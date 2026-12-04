@@ -212,6 +212,136 @@ pub fn ffmpeg_has_encoder(dir: &str, encoder: &str) -> bool {
     }
 }
 
+/// An OS-native hardware H.264 video encoder verified to work on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwEncoder {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub pre_input: &'static [&'static str],
+    pub vf_suffix: &'static str,
+    pub encode: &'static [&'static str],
+}
+
+/// Platform-native hardware H.264 encoder candidates in priority order.
+pub fn hw_h264_candidates() -> &'static [HwEncoder] {
+    #[cfg(target_os = "macos")]
+    {
+        &[HwEncoder {
+            name: "h264_videotoolbox",
+            label: "VideoToolbox",
+            pre_input: &[],
+            vf_suffix: "",
+            encode: &["-c:v", "h264_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p", "-allow_sw", "1"],
+        }]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            HwEncoder {
+                name: "h264_nvenc",
+                label: "NVENC",
+                pre_input: &[],
+                vf_suffix: "",
+                encode: &["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-b:v", "0", "-pix_fmt", "yuv420p"],
+            },
+            HwEncoder {
+                name: "h264_qsv",
+                label: "Quick Sync",
+                pre_input: &[],
+                vf_suffix: "",
+                encode: &["-c:v", "h264_qsv", "-global_quality", "21", "-pix_fmt", "nv12"],
+            },
+            HwEncoder {
+                name: "h264_amf",
+                label: "AMD AMF",
+                pre_input: &[],
+                vf_suffix: "",
+                encode: &["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "21", "-qp_p", "21", "-pix_fmt", "yuv420p"],
+            },
+            HwEncoder {
+                name: "h264_mf",
+                label: "Media Foundation",
+                pre_input: &[],
+                vf_suffix: "",
+                encode: &["-c:v", "h264_mf", "-rate_control", "quality", "-quality", "75", "-pix_fmt", "yuv420p"],
+            },
+        ]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        &[
+            HwEncoder {
+                name: "h264_nvenc",
+                label: "NVENC",
+                pre_input: &[],
+                vf_suffix: "",
+                encode: &["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-b:v", "0", "-pix_fmt", "yuv420p"],
+            },
+            HwEncoder {
+                name: "h264_vaapi",
+                label: "VA-API",
+                pre_input: &["-vaapi_device", "/dev/dri/renderD128"],
+                vf_suffix: "format=nv12,hwupload",
+                encode: &["-c:v", "h264_vaapi", "-qp", "21"],
+            },
+            HwEncoder {
+                name: "h264_qsv",
+                label: "Quick Sync",
+                pre_input: &[],
+                vf_suffix: "",
+                encode: &["-c:v", "h264_qsv", "-global_quality", "21", "-pix_fmt", "nv12"],
+            },
+        ]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        &[]
+    }
+}
+
+static HW_H264: LazyLock<Mutex<HashMap<String, Option<HwEncoder>>>> = LazyLock::new(Default::default);
+
+/// Probe and cache the best working OS-native hardware H.264 encoder for `dir` (None -> CPU libx264).
+pub fn working_hw_h264(dir: Option<&str>) -> Option<HwEncoder> {
+    let key = dir.unwrap_or("").to_string();
+    if let Some(cached) = HW_H264.lock().unwrap().get(&key) {
+        return *cached;
+    }
+    let exe = exe_in("ffmpeg", dir);
+    let mut found = None;
+    for &cand in hw_h264_candidates() {
+        if let Some(d) = dir {
+            if !ffmpeg_has_encoder(d, cand.name) {
+                continue;
+            }
+        }
+        if cand.name == "h264_vaapi" && !Path::new("/dev/dri/renderD128").exists() {
+            continue;
+        }
+        let mut cmd = Command::new(&exe);
+        cmd.args(["-hide_banner", "-loglevel", "error"]);
+        cmd.args(cand.pre_input);
+        cmd.args(["-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04"]);
+        if !cand.vf_suffix.is_empty() {
+            cmd.args(["-vf", cand.vf_suffix]);
+        }
+        cmd.args(["-frames:v", "1"]);
+        cmd.args(cand.encode);
+        cmd.args(["-f", "null", "-"]);
+        if cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+            found = Some(cand);
+            break;
+        }
+    }
+    HW_H264.lock().unwrap().insert(key, found);
+    found
+}
+
+/// Human-readable name of the cached hardware encoder if already probed (never blocks UI draw).
+pub fn cached_hw_h264_label() -> Option<&'static str> {
+    HW_H264.lock().unwrap().values().flatten().next().map(|e| e.label)
+}
+
 /// `name` inside `dir` if it's there, else on PATH, else the bare name.
 pub fn exe_in(name: &str, dir: Option<&str>) -> String {
     if let Some(d) = dir {

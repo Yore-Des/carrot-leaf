@@ -63,6 +63,7 @@ pub struct Job {
     pub fields: HashMap<String, String>,
     pub started: Option<std::time::Instant>,
     pub keep_transcript: bool,
+    pub info_json: Option<(Value, std::time::Instant)>,
     pub cancel: Cancel,
 }
 
@@ -85,6 +86,7 @@ impl Job {
             fields: HashMap::new(),
             started: None,
             keep_transcript: false,
+            info_json: None,
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -97,6 +99,39 @@ impl Job {
 }
 
 pub const CANCELLED: &str = "Cancelled";
+pub const SKIPPED_ARCHIVE: &str = "carrot:skipped-archive";
+const INFO_JSON_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    pub cookies_browser: String,
+    pub concurrent_fragments: usize,
+    pub rate_limit: String,
+    pub archive_path: Option<PathBuf>,
+}
+
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Stable staging folder for `job` inside `download_dir`, so retries resume `.part` files.
+pub fn stage_dir(download_dir: &Path, job: &Job) -> PathBuf {
+    let key = format!("{}|{}|{}", job.url, job.choice.label(), job.template);
+    download_dir.join(".carrot-stage").join(format!("{:016x}", fnv1a(&key)))
+}
+
+/// Remove a job's staging folder (and `.carrot-stage` itself if empty).
+pub fn cleanup_stage(download_dir: &Path, job: &Job) {
+    let dir = stage_dir(download_dir, job);
+    let _ = std::fs::remove_dir_all(&dir);
+    let parent = download_dir.join(".carrot-stage");
+    let _ = std::fs::remove_dir(&parent);
+}
 
 fn pp_label(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -119,6 +154,12 @@ const SCRATCH_SUFFIXES: &[&str] = &["part", "ytdl", "temp", "jpg", "webp", "png"
 
 /// Download and convert `job`. Blocks; returns the final file path.
 pub fn run_job(job: &Job, download_dir: &Path, on_progress: &mut dyn FnMut(Progress), cookies_browser: &str) -> Result<String, String> {
+    let opts = RunOptions { cookies_browser: cookies_browser.into(), concurrent_fragments: 4, ..Default::default() };
+    run_job_with(job, download_dir, on_progress, &opts)
+}
+
+/// Download and convert `job` with full `RunOptions` (fragments, rate limit, archive, resumable staging).
+pub fn run_job_with(job: &Job, download_dir: &Path, on_progress: &mut dyn FnMut(Progress), opts: &RunOptions) -> Result<String, String> {
     on_progress(Progress::new(State::Preparing, "Getting ready", None));
     let mut ffmpeg = deps::find_ffmpeg(false)?;
     if ffmpeg.is_none() {
@@ -126,17 +167,32 @@ pub fn run_job(job: &Job, download_dir: &Path, on_progress: &mut dyn FnMut(Progr
         ffmpeg = deps::find_ffmpeg(true)?;
     }
     std::fs::create_dir_all(download_dir).map_err(|e| e.to_string())?;
-    // Work in a private folder so intermediate files never clash with files already there.
-    let work = tempfile::Builder::new().prefix(".carrot-leaf-").tempdir_in(download_dir).map_err(|e| e.to_string())?;
-    run(job, work.path(), download_dir, ffmpeg.as_ref().map(|t| t.path.as_str()), on_progress, cookies_browser)
+    // Stable staging folder so retries pick up `.part` files instead of restarting from 0%.
+    let work = stage_dir(download_dir, job);
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let res = run(job, &work, download_dir, ffmpeg.as_ref().map(|t| t.path.as_str()), on_progress, opts);
+    if res.is_ok() {
+        cleanup_stage(download_dir, job);
+    }
+    res
 }
 
-fn run(job: &Job, work: &Path, download_dir: &Path, ffmpeg: Option<&str>, on_progress: &mut dyn FnMut(Progress), cookies_browser: &str) -> Result<String, String> {
+fn run(job: &Job, work: &Path, download_dir: &Path, ffmpeg: Option<&str>, on_progress: &mut dyn FnMut(Progress), opts: &RunOptions) -> Result<String, String> {
     let native_vorbis = ffmpeg.is_some_and(|f| !deps::ffmpeg_has_encoder(f, "libvorbis"));
+    let archive_str = opts.archive_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     let mut args = build_args(
         &job.choice,
         &work.to_string_lossy(),
-        &BuildArgs { ffmpeg_location: ffmpeg, cookies_browser, native_vorbis, template: &job.template, fields: &job.fields },
+        &BuildArgs {
+            ffmpeg_location: ffmpeg,
+            cookies_browser: &opts.cookies_browser,
+            native_vorbis,
+            template: &job.template,
+            fields: &job.fields,
+            concurrent_fragments: opts.concurrent_fragments,
+            rate_limit: &opts.rate_limit,
+            archive_path: archive_str.as_deref(),
+        },
     );
     args.extend(
         [
@@ -158,51 +214,92 @@ fn run(job: &Job, work: &Path, download_dir: &Path, ffmpeg: Option<&str>, on_pro
     };
     args.push("--print".into());
     args.push(format!("after_move:[carrotdone] %(.{{{fields}}})j"));
-    let mut cmd = deps::yt_dlp_command();
-    cmd.args(&args).arg("--").arg(&job.url);
 
-    let mut seen: Vec<String> = vec![];
-    let mut done_info: Option<Value> = None;
-    let result = run_lines(cmd, &job.cancel, |line| {
-        if let Some(rest) = line.strip_prefix("[carrot] ") {
-            let p: Vec<&str> = rest.split('|').collect();
-            if p.len() < 7 {
-                return;
+    // Reuse freshly probed info JSON when available to skip a second extraction round-trip.
+    let info_file = job
+        .info_json
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < INFO_JSON_MAX_AGE)
+        .and_then(|(val, _)| {
+            let p = work.join(".carrot-probe.info.json");
+            serde_json::to_vec(val).ok().and_then(|bytes| std::fs::write(&p, bytes).ok().map(|()| p))
+        });
+
+    let mut run_once = |load_info: Option<&Path>| -> Result<(super::proc::Finished, Option<Value>, bool), String> {
+        let mut cmd = deps::yt_dlp_command();
+        cmd.args(&args);
+        if let Some(p) = load_info {
+            cmd.arg("--load-info-json").arg(p);
+        } else {
+            cmd.arg("--").arg(&job.url);
+        }
+        let mut seen: Vec<String> = vec![];
+        let mut done_info: Option<Value> = None;
+        let mut archived = false;
+        let result = run_lines(cmd, &job.cancel, |line| {
+            if line.contains("has already been recorded in the archive") {
+                archived = true;
             }
-            let num = |s: &str| s.parse::<f64>().ok();
-            let fmt = p[6].to_string();
-            if !seen.contains(&fmt) {
-                seen.push(fmt);
-            }
-            if p[0] == "downloading" {
-                let total = num(p[2]).or_else(|| num(p[3])).filter(|t| *t > 0.0);
-                let done = num(p[1]).unwrap_or(0.0);
-                let label = if seen.len() <= 1 { "Downloading".to_string() } else { format!("Downloading part {}", seen.len()) };
-                on_progress(Progress {
-                    state: State::Downloading,
-                    status: label,
-                    fraction: total.map(|t| (done / t).min(1.0)),
-                    speed: num(p[4]),
-                    eta: num(p[5]),
-                });
-            }
-        } else if let Some(rest) = line.strip_prefix("[carrotpp] ") {
-            if let Some((status, name)) = rest.split_once('|') {
-                if status == "started" {
-                    if let Some(label) = pp_label(name) {
-                        on_progress(Progress::new(State::Converting, label, None));
+            if let Some(rest) = line.strip_prefix("[carrot] ") {
+                let p: Vec<&str> = rest.split('|').collect();
+                if p.len() < 7 {
+                    return;
+                }
+                let num = |s: &str| s.parse::<f64>().ok();
+                let fmt = p[6].to_string();
+                if !seen.contains(&fmt) {
+                    seen.push(fmt);
+                }
+                if p[0] == "downloading" {
+                    let total = num(p[2]).or_else(|| num(p[3])).filter(|t| *t > 0.0);
+                    let done = num(p[1]).unwrap_or(0.0);
+                    let label = if seen.len() <= 1 { "Downloading".to_string() } else { format!("Downloading part {}", seen.len()) };
+                    on_progress(Progress {
+                        state: State::Downloading,
+                        status: label,
+                        fraction: total.map(|t| (done / t).min(1.0)),
+                        speed: num(p[4]),
+                        eta: num(p[5]),
+                    });
+                }
+            } else if let Some(rest) = line.strip_prefix("[carrotpp] ") {
+                if let Some((status, name)) = rest.split_once('|') {
+                    if status == "started" {
+                        if let Some(label) = pp_label(name) {
+                            on_progress(Progress::new(State::Converting, label, None));
+                        }
                     }
                 }
+            } else if let Some(rest) = line.strip_prefix("[carrotdone] ") {
+                done_info = serde_json::from_str(rest).ok();
             }
-        } else if let Some(rest) = line.strip_prefix("[carrotdone] ") {
-            done_info = serde_json::from_str(rest).ok();
+        });
+        match result {
+            Err(RunError::Cancelled) => Err(CANCELLED.into()),
+            Err(RunError::Spawn(e)) => Err(format!("Couldn't run yt-dlp: {e}")),
+            Ok(f) => {
+                if f.stderr.contains("has already been recorded in the archive") {
+                    archived = true;
+                }
+                Ok((f, done_info, archived))
+            }
         }
-    });
-    let finished = match result {
-        Err(RunError::Cancelled) => return Err(CANCELLED.into()),
-        Err(RunError::Spawn(e)) => return Err(format!("Couldn't run yt-dlp: {e}")),
-        Ok(f) => f,
     };
+
+    let (finished, done_info, archived) = match info_file.as_deref() {
+        Some(p) => {
+            let first = run_once(Some(p))?;
+            let _ = std::fs::remove_file(p);
+            if first.0.status.success() {
+                first
+            } else {
+                // Cached info JSON expired or rejected by extractor: transparently fall back to live URL.
+                run_once(None)?
+            }
+        }
+        None => run_once(None)?,
+    };
+
     if !finished.status.success() {
         let line = errors::error_line(&finished.stderr);
         return Err(if line.is_empty() { format!("yt-dlp failed ({})", finished.status) } else { line });
@@ -210,6 +307,9 @@ fn run(job: &Job, work: &Path, download_dir: &Path, ffmpeg: Option<&str>, on_pro
     let info = done_info.unwrap_or(Value::Null);
     let produced = info.get("filepath").and_then(Value::as_str).map(PathBuf::from).or_else(|| largest_file(work));
     let Some(produced) = produced.filter(|p| p.is_file()) else {
+        if archived || opts.archive_path.is_some() {
+            return Ok(SKIPPED_ARCHIVE.into());
+        }
         return Err("Download finished but no file was produced.".into());
     };
     let mut main = produced.clone();

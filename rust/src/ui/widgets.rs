@@ -321,29 +321,180 @@ impl ListState {
     }
 }
 
-// ---------- pictures ----------
+// ---------- pictures & native terminal graphics ----------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GraphicsProtocol {
+    HalfBlock,
+    Kitty,
+    ITerm2,
+}
+
+/// Detect whether the active terminal supports native inline images (Kitty / iTerm2) or half-block fallback.
+pub fn graphics_protocol() -> GraphicsProtocol {
+    static PROTO: std::sync::OnceLock<GraphicsProtocol> = std::sync::OnceLock::new();
+    *PROTO.get_or_init(|| {
+        if std::env::var_os("TMUX").is_some() || std::env::var_os("STY").is_some() {
+            return GraphicsProtocol::HalfBlock;
+        }
+        let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
+        let prog = std::env::var("TERM_PROGRAM").unwrap_or_default().to_lowercase();
+        let lc = std::env::var("LC_TERMINAL").unwrap_or_default().to_lowercase();
+        if std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || term.contains("kitty")
+            || term.contains("ghostty")
+            || matches!(prog.as_str(), "ghostty" | "wezterm" | "kitty")
+        {
+            GraphicsProtocol::Kitty
+        } else if prog == "iterm.app" || lc == "iterm2" {
+            GraphicsProtocol::ITerm2
+        } else {
+            GraphicsProtocol::HalfBlock
+        }
+    })
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn encode_png_b64(img: &RgbImage) -> Option<String> {
+    use image::ImageEncoder;
+    let mut buf = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut buf)
+        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(base64_encode(&buf))
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeImage {
+    pub id: u64,
+    pub rect: Rect,
+    pub png_b64: String,
+}
+
+#[derive(Default)]
+pub struct GraphicsLayer {
+    last: Option<(u64, Rect)>,
+}
+
+impl GraphicsLayer {
+    pub fn sync(&mut self, out: &mut impl std::io::Write, wanted: Option<NativeImage>) {
+        let proto = graphics_protocol();
+        if proto == GraphicsProtocol::HalfBlock {
+            return;
+        }
+        match wanted {
+            None => {
+                if self.last.take().is_some() && proto == GraphicsProtocol::Kitty {
+                    let _ = out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+                    let _ = out.flush();
+                }
+            }
+            Some(img) => {
+                if self.last == Some((img.id, img.rect)) {
+                    return;
+                }
+                if proto == GraphicsProtocol::Kitty {
+                    let _ = out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+                    let _ = write!(out, "\x1b[{};{}H", img.rect.y + 1, img.rect.x + 1);
+                    let bytes = img.png_b64.as_bytes();
+                    let chunks: Vec<&[u8]> = bytes.chunks(4096).collect();
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        let more = usize::from(idx + 1 < chunks.len());
+                        if idx == 0 {
+                            let _ = write!(out, "\x1b_Ga=T,f=100,c={},r={},q=2,m={};", img.rect.width, img.rect.height, more);
+                        } else {
+                            let _ = write!(out, "\x1b_Gm={};", more);
+                        }
+                        let _ = out.write_all(chunk);
+                        let _ = out.write_all(b"\x1b\\");
+                    }
+                    let _ = out.flush();
+                } else if proto == GraphicsProtocol::ITerm2 {
+                    let _ = write!(
+                        out,
+                        "\x1b[{};{}H\x1b]1337;File=inline=1;width={};height={};preserveAspectRatio=0:{}\x07",
+                        img.rect.y + 1,
+                        img.rect.x + 1,
+                        img.rect.width,
+                        img.rect.height,
+                        img.png_b64
+                    );
+                    let _ = out.flush();
+                }
+                self.last = Some((img.id, img.rect));
+            }
+        }
+    }
+
+    pub fn clear(&mut self, out: &mut impl std::io::Write) {
+        self.sync(out, None);
+    }
+}
+
+static PIC_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Default)]
 pub struct Picture {
     pub image: Option<RgbImage>,
+    id: u64,
     cache: RefCell<Option<((u16, u16), RgbImage)>>,
+    png_cache: RefCell<Option<((u16, u16), String)>>,
 }
 
 impl Picture {
     pub fn set(&mut self, image: Option<RgbImage>) {
         self.image = image;
+        self.id = PIC_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.cache.borrow_mut() = None;
+        *self.png_cache.borrow_mut() = None;
+    }
+    /// Prepare a crisp native PNG payload for Kitty/iTerm2 terminals, cached per cell size.
+    pub fn native_payload(&self, r: Rect) -> Option<NativeImage> {
+        if graphics_protocol() == GraphicsProtocol::HalfBlock || r.width < 2 || r.height < 1 {
+            return None;
+        }
+        let img = self.image.as_ref()?;
+        let key = (r.width, r.height);
+        let mut cache = self.png_cache.borrow_mut();
+        if cache.as_ref().map(|c| c.0) != Some(key) {
+            let scaled = fit(img, (r.width as u32 * 12).min(640), (r.height as u32 * 24).min(360));
+            let b64 = encode_png_b64(&scaled)?;
+            *cache = Some((key, b64));
+        }
+        Some(NativeImage { id: self.id, rect: r, png_b64: cache.as_ref()?.1.clone() })
     }
     /// The picture cropped to fill `r`, two pixels per cell; a ▶ on panel when there's none.
     pub fn draw(&self, p: &mut Painter, r: Rect) {
+        self.draw_mode(p, r, false);
+    }
+    /// When `native_active` is true, leaves cells blank for Kitty/iTerm2 graphics to paint cleanly on top.
+    pub fn draw_mode(&self, p: &mut Painter, r: Rect, native_active: bool) {
         let t = p.t;
-        p.fill(r, t.panel);
+        p.fill(r, if native_active && self.image.is_some() { t.bg } else { t.panel });
         let Some(img) = &self.image else {
             if r.height > 0 {
                 p.line(r.x, r.y + r.height / 2, r.width, Line::from(Span::styled("▶", bold(t.muted).bg(t.panel.color()))), Align::Center);
             }
             return;
         };
+        if native_active && graphics_protocol() != GraphicsProtocol::HalfBlock {
+            return;
+        }
         let (w, h) = (r.width, r.height);
         if w < 2 || h < 1 {
             return;

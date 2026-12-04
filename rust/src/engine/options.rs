@@ -351,6 +351,9 @@ pub struct BuildArgs<'a> {
     pub native_vorbis: bool,
     pub template: &'a str,
     pub fields: &'a HashMap<String, String>,
+    pub concurrent_fragments: usize,
+    pub rate_limit: &'a str,
+    pub archive_path: Option<&'a str>,
 }
 
 /// yt-dlp command-line arguments for `choice`, writing into `download_dir`.
@@ -367,6 +370,16 @@ pub fn build_args(choice: &Choice, download_dir: &str, b: &BuildArgs) -> Vec<Str
         "--no-warnings".into(),
     ];
     let push = |a: &mut Vec<String>, items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
+    if b.concurrent_fragments > 1 {
+        let n = b.concurrent_fragments.to_string();
+        push(&mut a, &["-N", &n]);
+    }
+    if !b.rate_limit.is_empty() {
+        push(&mut a, &["--limit-rate", b.rate_limit]);
+    }
+    if let Some(arch) = b.archive_path {
+        push(&mut a, &["--download-archive", arch]);
+    }
     if let Some(f) = b.ffmpeg_location {
         push(&mut a, &["--ffmpeg-location", f]);
     }
@@ -476,5 +489,27 @@ mod tests {
         assert_eq!(video_qualities("webm", Some(720)), vec!["best", "720", "480", "360"]);
         assert_eq!(video_qualities("gif", Some(200)), vec!["240"]);
         assert_eq!(audio_qualities("flac"), vec!["best"]);
+    }
+
+    #[test]
+    fn speed_and_archive_flags() {
+        let fields = HashMap::new();
+        let args = build_args(
+            &Choice::new("video", "mp4", "best"),
+            "/tmp/out",
+            &BuildArgs {
+                ffmpeg_location: None,
+                cookies_browser: "",
+                native_vorbis: false,
+                template: DEFAULT_TEMPLATE,
+                fields: &fields,
+                concurrent_fragments: 8,
+                rate_limit: "10M",
+                archive_path: Some("/tmp/archive.txt"),
+            },
+        );
+        assert!(args.windows(2).any(|w| w == ["-N", "8"]));
+        assert!(args.windows(2).any(|w| w == ["--limit-rate", "10M"]));
+        assert!(args.windows(2).any(|w| w == ["--download-archive", "/tmp/archive.txt"]));
     }
 }

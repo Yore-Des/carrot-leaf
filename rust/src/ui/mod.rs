@@ -16,7 +16,7 @@ use crate::config::{self, Settings};
 use crate::engine::frames::FrameSource;
 use crate::engine::local::FileInfo;
 use crate::engine::options::Choice;
-use crate::engine::probe::{PlaylistInfo, Probed, VideoInfo};
+use crate::engine::probe::{PlaylistInfo, Probed, SearchHit, VideoInfo};
 use crate::engine::runner::Progress;
 use crate::library::{Followed, Preset};
 use crate::transcripts::Transcript;
@@ -62,6 +62,7 @@ pub enum Msg {
     Transcripts(Vec<Transcript>),
     Frame { token: u64, image: RgbImage },
     Sites(Vec<(String, bool)>),
+    SearchHits { token: u64, result: Result<Vec<SearchHit>, String> },
 }
 
 /// What a dialog closes with, or hands to the main screen while it stays open.
@@ -80,6 +81,8 @@ pub enum Res {
     Theme(String),
     /// From the mix/playlist question: true loads the whole list to pick from.
     WholeList(bool),
+    /// From YouTube search: open this video URL.
+    OpenUrl(String),
 }
 
 pub enum Out {
@@ -105,6 +108,7 @@ pub enum Purpose {
     Browse,
     Theme(String),
     ListAsk(String),
+    YouTubeSearch,
 }
 
 pub struct Cx<'a> {
@@ -202,6 +206,7 @@ pub fn run(initial: String) -> i32 {
     }
     let size = terminal.size().map(|s| (s.width, s.height)).unwrap_or((80, 24));
     let mut app = screen::App::new(settings, tx, size);
+    let mut graphics = widgets::GraphicsLayer::default();
     app.start(initial);
     loop {
         if app.dirty {
@@ -210,6 +215,7 @@ pub fn run(initial: String) -> i32 {
                 let area = f.area();
                 app.render(f.buffer_mut(), area);
             });
+            graphics.sync(&mut std::io::stdout(), app.native_image());
             if std::mem::take(&mut app.toasts.bell) {
                 let _ = std::io::stdout().write_all(b"\x07");
                 let _ = std::io::stdout().flush();
@@ -236,6 +242,7 @@ pub fn run(initial: String) -> i32 {
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    graphics.clear(&mut std::io::stdout());
     app.shutdown();
     drop(terminal);
     restore();
@@ -250,6 +257,7 @@ pub fn run(initial: String) -> i32 {
 /// The modal frame: dims what's under it, then a rounded accent box with padding 1 2,
 /// centred, scrolling its content when it doesn't fit.
 pub fn draw_dialog(buf: &mut Buffer, t: &'static Theme, clicks: &mut Vec<(Rect, String)>, tick: u64, area: Rect, d: &dyn Dialog) {
+    clicks.clear();
     {
         let mut p = Painter { buf, t, clicks, tick };
         p.dim(0.7);

@@ -7,12 +7,12 @@ use super::draw::{bold, fg, on, width, wrap, Align, Painter};
 use super::fmt::{duration_text, human_eta, human_size, short_path};
 use super::mascot::{self, Mascot};
 use super::theme::{self, Rgb, TabStyle, Theme};
-use super::widgets::{block_bar, flat_button, loading_dots, Edit, ListState, Picture, Severity, TextInput, Toasts};
+use super::widgets::{block_bar, flat_button, loading_dots, Edit, ListState, NativeImage, Picture, Severity, TextInput, Toasts};
 use super::{draw_dialog, logo, work, Cx, Dialog, Msg, Out, Purpose, Res};
 use crate::config::{self, Settings};
 use crate::engine::errors::{self, FriendlyError, Kind};
 use crate::engine::local::{self, FileInfo, Media};
-use crate::engine::options::{download_choice, safe_name, Choice, Extras};
+use crate::engine::options::{safe_name, Choice, Extras};
 use crate::engine::probe::{self, PlaylistInfo, Probed, VideoInfo};
 use crate::engine::runner::{self, Job, Progress, State};
 use crate::engine::{deps, desktop, update};
@@ -34,11 +34,48 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const NOTIFY_AFTER: f64 = 20.0;
 const LEADER: usize = 10;
 
-const EMPTY_HINT: &str = "YouTube and 1,300+ other sites work, playlists and channels too. Enter loads a link you typed.";
+const EMPTY_HINT: &str = "YouTube and 1,300+ other sites work, playlists and channels too. Paste multiple links at once, or type a search and press Enter.";
 const FILES_HINT: &str = "Drag files from Finder or Explorer into this window, or press f to browse. Video, audio and images all work, and you can add several at once.";
 
 pub fn looks_like_url(text: &str) -> bool {
     URL_RE.is_match(text) && text.contains('.')
+}
+
+/// Extract 2+ valid URLs from multi-line text (ignoring blanks and `#` comments).
+pub fn extract_batch_urls(text: &str) -> Vec<String> {
+    let lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    if lines.len() >= 2 && lines.iter().all(|l| looks_like_url(l)) {
+        lines
+    } else {
+        vec![]
+    }
+}
+
+/// If `path` is a small `.txt` file whose non-empty lines are all URLs, return them.
+fn urls_from_txt_file(path: &Path) -> Option<Vec<String>> {
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")) {
+        return None;
+    }
+    if path.metadata().ok()?.len() > 512 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    if !lines.is_empty() && lines.iter().all(|l| looks_like_url(l)) {
+        Some(lines)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -52,9 +89,12 @@ enum Focus {
     Url,
     Button(&'static str),
     Cancel(u64),
+    Retry(u64),
+    OpenJob(u64),
     FileInput,
     FileList,
     FileButton(&'static str),
+    None,
 }
 
 enum Card {
@@ -71,7 +111,7 @@ struct FilesPane {
     files: Vec<FileInfo>,
     list: ListState,
     jobs: Vec<Job>,
-    running: Option<u64>,
+    active: Vec<u64>,
     last_file: Option<String>,
     reading: usize,
     status: String,
@@ -99,6 +139,7 @@ pub struct App {
     url: TextInput,
     card: Card,
     thumb: Picture,
+    thumb_rect: std::cell::Cell<Option<Rect>>,
     follow: Option<bool>,
     picked: BTreeSet<usize>,
     loading_url: Option<String>,
@@ -162,9 +203,10 @@ impl App {
             modals: vec![],
             tab: Tab::Download,
             focus: Focus::Url,
-            url: TextInput::new("", "Paste a video link…  (YouTube, Vimeo, SoundCloud, X, …)"),
+            url: TextInput::new("", "Paste a link (or type to search YouTube)…"),
             card: Card::Empty,
             thumb: Picture::default(),
+            thumb_rect: std::cell::Cell::new(None),
             follow: None,
             picked: BTreeSet::new(),
             loading_url: None,
@@ -196,13 +238,31 @@ impl App {
 
     pub fn start(&mut self, initial: String) {
         let paths = if initial.is_empty() { vec![] } else { local::parse_paths(&initial) };
-        if !paths.is_empty() {
+        if paths.len() == 1 && urls_from_txt_file(&paths[0]).is_some() {
+            if let Some(urls) = urls_from_txt_file(&paths[0]) {
+                self.enqueue_batch_urls(urls);
+            }
+        } else if !paths.is_empty() {
             self.add_files(paths); // `carrot clip.mov` opens the Convert files tab
         } else if !initial.is_empty() {
             self.url.set(&initial);
             self.load(&initial);
         } else {
             self.check_clipboard();
+        }
+        // Restore any unfinished download jobs from the previous session.
+        let restored = library::queue_load();
+        if !restored.is_empty() {
+            let n = restored.len();
+            for sj in restored {
+                let mut job = Job::new(&sj.url, &sj.title, sj.choice());
+                job.template = sj.template;
+                job.fields = sj.fields;
+                job.keep_transcript = sj.keep_transcript;
+                self.jobs.push(job);
+            }
+            self.pump();
+            self.toasts.info(&format!("Resumed {n} unfinished download{} from last session.", if n != 1 { "s" } else { "" }));
         }
         self.check_for_update();
         self.prefetch_ffmpeg();
@@ -214,11 +274,39 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        self.persist_queue();
         for j in self.jobs.iter().chain(self.files.jobs.iter()) {
             if !j.state.finished() {
                 j.cancel();
             }
         }
+    }
+
+    fn persist_queue(&self) {
+        let pending: Vec<library::SavedJob> = self
+            .jobs
+            .iter()
+            .filter(|j| !j.state.finished() && !j.cancelled())
+            .map(|j| library::SavedJob {
+                url: j.url.clone(),
+                title: j.title.clone(),
+                kind: j.choice.kind.clone(),
+                fmt: j.choice.fmt.clone(),
+                quality: j.choice.quality.clone(),
+                extras: j.choice.extras.clone(),
+                template: j.template.clone(),
+                fields: j.fields.clone(),
+                keep_transcript: j.keep_transcript,
+            })
+            .collect();
+        library::queue_save(&pending);
+    }
+
+    pub fn native_image(&self) -> Option<NativeImage> {
+        if !self.modals.is_empty() {
+            return None;
+        }
+        self.thumb_rect.get().and_then(|r| self.thumb.native_payload(r))
     }
 
     fn cx(&mut self) -> (Cx<'_>, &mut Vec<(Box<dyn Dialog>, Purpose)>) {
@@ -518,6 +606,13 @@ impl App {
                 self.pick_next = whole;
                 self.load(&url);
             }
+            (Purpose::YouTubeSearch, Res::OpenUrl(url)) => {
+                if self.tab != Tab::Download {
+                    self.show_tab(Tab::Download);
+                }
+                self.url.set(&url);
+                self.load(&url);
+            }
             _ => {}
         }
     }
@@ -542,12 +637,24 @@ impl App {
         matches!(self.focus, Focus::Url | Focus::FileInput)
     }
 
+    fn job_focus(j: &Job) -> Option<Focus> {
+        if !j.state.finished() && !j.cancelled() {
+            Some(Focus::Cancel(j.id))
+        } else if matches!(j.state, State::Failed | State::Cancelled) {
+            Some(Focus::Retry(j.id))
+        } else if j.state == State::Done && j.filepath.as_deref().is_some_and(|p| !p.is_empty()) {
+            Some(Focus::OpenJob(j.id))
+        } else {
+            None
+        }
+    }
+
     fn focus_chain(&self) -> Vec<Focus> {
         let mut out = vec![];
         if self.tab == Tab::Download {
             out.push(Focus::Url);
             out.extend(self.card_buttons().into_iter().map(|(id, _)| Focus::Button(id)));
-            out.extend(self.jobs.iter().rev().filter(|j| !j.state.finished() && !j.cancelled()).map(|j| Focus::Cancel(j.id)));
+            out.extend(self.jobs.iter().rev().filter_map(Self::job_focus));
         } else {
             out.push(Focus::FileInput);
             if !self.files.files.is_empty() {
@@ -555,7 +662,10 @@ impl App {
                 out.push(Focus::FileButton("convert"));
                 out.push(Focus::FileButton("remove"));
             }
-            out.extend(self.files.jobs.iter().rev().filter(|j| !j.state.finished() && !j.cancelled()).map(|j| Focus::Cancel(j.id)));
+            out.extend(self.files.jobs.iter().rev().filter_map(Self::job_focus));
+        }
+        if out.len() == 1 {
+            out.push(Focus::None);
         }
         out
     }
@@ -626,6 +736,8 @@ impl App {
                 Focus::Button(id) => return self.press(id),
                 Focus::FileButton(id) => return self.action(if id == "convert" { "convert" } else { "remove_file" }),
                 Focus::Cancel(id) => return self.cancel(id),
+                Focus::Retry(id) => return self.retry_job(id),
+                Focus::OpenJob(id) => return self.open_job(id),
                 Focus::FileList if k.code == KeyCode::Enter => return self.action("convert"),
                 _ => {}
             }
@@ -645,6 +757,7 @@ impl App {
             's' => "settings",
             't' => "themes",
             'x' => "cancel_download",
+            'k' => "clear_done",
             'o' => "reveal",
             'u' => "update",
             'f' => "browse",
@@ -673,7 +786,18 @@ impl App {
             return;
         }
         let t = text.trim();
+        let batch = extract_batch_urls(t);
+        if !batch.is_empty() {
+            self.enqueue_batch_urls(batch);
+            return;
+        }
         let paths = local::parse_paths(t);
+        if paths.len() == 1 {
+            if let Some(urls) = urls_from_txt_file(&paths[0]) {
+                self.enqueue_batch_urls(urls);
+                return;
+            }
+        }
         if !paths.is_empty() {
             self.add_files(paths);
             return;
@@ -706,6 +830,10 @@ impl App {
             return;
         }
         if !self.modals.is_empty() {
+            if id == "modal:close" {
+                self.apply_out(Out::Close(None));
+                return;
+            }
             let (mut cx, modals) = self.cx();
             let out = modals.last_mut().unwrap().0.click(id, &mut cx);
             self.apply_out(out);
@@ -730,6 +858,16 @@ impl App {
                     self.cancel(n);
                 }
             }
+            "retry" => {
+                if let Ok(n) = arg.parse() {
+                    self.retry_job(n);
+                }
+            }
+            "openjob" => {
+                if let Ok(n) = arg.parse() {
+                    self.open_job(n);
+                }
+            }
             "files" => {
                 if let Ok(n) = arg.parse() {
                     self.files.list.index = n;
@@ -743,10 +881,36 @@ impl App {
 
     // ---------- URL handling ----------
 
+    fn enqueue_batch_urls(&mut self, urls: Vec<String>) {
+        if urls.is_empty() {
+            return;
+        }
+        if self.tab != Tab::Download {
+            self.show_tab(Tab::Download);
+        }
+        let choice = self.settings.quick_choice();
+        let n = urls.len();
+        for raw in urls {
+            let url = if raw.contains("://") { raw } else { format!("https://{raw}") };
+            let job = Job::new(&url, &url, choice.clone());
+            self.add_job(job);
+        }
+        self.url.set("");
+        self.pump();
+        self.toasts.notify(&format!("Queued {n} links as {}.", choice.base_label()), "Batch added", Severity::Info);
+    }
+
     fn url_changed(&mut self) {
         self.debounce = None;
         let value = self.url.value.trim().to_string();
         let paths = local::parse_paths(&value);
+        if paths.len() == 1 {
+            if let Some(urls) = urls_from_txt_file(&paths[0]) {
+                self.url.set("");
+                self.enqueue_batch_urls(urls);
+                return;
+            }
+        }
         if !paths.is_empty() {
             self.url.set("");
             self.add_files(paths);
@@ -765,9 +929,24 @@ impl App {
         }
         self.debounce = None;
         let paths = local::parse_paths(&value);
+        if paths.len() == 1 {
+            if let Some(urls) = urls_from_txt_file(&paths[0]) {
+                self.url.set("");
+                self.enqueue_batch_urls(urls);
+                return;
+            }
+        }
         if !paths.is_empty() {
             self.url.set("");
             self.add_files(paths);
+            return;
+        }
+        if !looks_like_url(&value) {
+            let query = value.strip_prefix('?').unwrap_or(&value).trim();
+            if !query.is_empty() {
+                let d = dialogs::YouTubeSearch::new(query.to_string(), self.settings.cookies_browser.clone(), &self.tx);
+                self.push(Box::new(d), Purpose::YouTubeSearch);
+            }
             return;
         }
         if Some(&value) == self.last_url.as_ref() && matches!(self.card, Card::Video(..) | Card::Playlist(_)) {
@@ -905,12 +1084,12 @@ impl App {
                 match &self.card {
                     Card::Playlist(pl) => {
                         let pl = pl.clone();
-                        let c = library::default_preset_for(&pl.extractor).map(|p| p.choice()).unwrap_or_else(download_choice);
+                        let c = library::default_preset_for(&pl.extractor).map(|p| p.choice()).unwrap_or_else(|| self.settings.quick_choice());
                         self.enqueue_playlist(&pl, c);
                     }
                     Card::Video(info, _) => {
                         let info = info.clone();
-                        let c = library::default_preset_for(&info.extractor).map(|p| p.choice()).unwrap_or_else(download_choice);
+                        let c = library::default_preset_for(&info.extractor).map(|p| p.choice()).unwrap_or_else(|| self.settings.quick_choice());
                         self.enqueue(&info, c);
                     }
                     _ => self.bell(),
@@ -997,13 +1176,14 @@ impl App {
             }
             "cancel_download" => {
                 let jobs = if files { &self.files.jobs } else { &self.jobs };
-                let running = if files { self.files.running } else { self.active.first().copied() };
+                let running = if files { self.files.active.first().copied() } else { self.active.first().copied() };
                 let target = running.or_else(|| jobs.iter().find(|j| j.state == State::Queued).map(|j| j.id));
                 match target {
                     Some(id) => self.cancel(id),
                     None => self.bell(),
                 }
             }
+            "clear_done" => self.clear_finished(),
             _ => {}
         }
     }
@@ -1134,19 +1314,33 @@ impl App {
         let tx = self.tx.clone();
         let _ = tx.send(Msg::Sync(true));
         super::spawn(move || {
-            for mut item in library::following_load() {
-                match probe::probe(&item.url, &cookies, library::SYNC_DEPTH) {
-                    Ok(Probed::Playlist(feed)) => {
-                        library::apply_sync(&mut item, Some(&feed), "");
-                    }
-                    Ok(_) => {
-                        library::apply_sync(&mut item, None, "No longer a list of videos.");
-                    }
-                    Err(e) => {
-                        library::apply_sync(&mut item, None, &errors::explain(&e).message);
-                    }
+            let items = library::following_load();
+            for chunk in items.chunks(4) {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .cloned()
+                    .map(|mut item| {
+                        let cookies = cookies.clone();
+                        std::thread::spawn(move || {
+                            match probe::probe(&item.url, &cookies, library::SYNC_DEPTH) {
+                                Ok(Probed::Playlist(feed)) => {
+                                    library::apply_sync(&mut item, Some(&feed), "");
+                                }
+                                Ok(_) => {
+                                    library::apply_sync(&mut item, None, "No longer a list of videos.");
+                                }
+                                Err(e) => {
+                                    library::apply_sync(&mut item, None, &errors::explain(&e).message);
+                                }
+                            }
+                            item
+                        })
+                    })
+                    .collect();
+                let updated: Vec<_> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+                if !updated.is_empty() {
+                    library::following_update_many(&updated);
                 }
-                library::following_update(&item);
             }
             let _ = tx.send(Msg::Sync(false));
         });
@@ -1210,25 +1404,27 @@ impl App {
     }
 
     fn prefetch_ffmpeg(&mut self) {
-        // Only fetch the bundled copy when there is no ffmpeg + ffprobe on PATH to use.
-        if std::env::var_os("CARROT_NO_FFMPEG_FETCH").is_some()
-            || deps::system_ffmpeg().is_some()
-            || deps::bundled_ffmpeg_ready()
-        {
-            return;
-        }
+        let need_fetch = std::env::var_os("CARROT_NO_FFMPEG_FETCH").is_none()
+            && deps::system_ffmpeg().is_none()
+            && !deps::bundled_ffmpeg_ready();
         let tx = self.tx.clone();
         super::spawn(move || {
-            let _ = tx.send(Msg::Ffmpeg(true));
-            let _ = deps::fetch_bundled_ffmpeg(false);
-            let _ = tx.send(Msg::Ffmpeg(false));
+            if need_fetch {
+                let _ = tx.send(Msg::Ffmpeg(true));
+                let _ = deps::fetch_bundled_ffmpeg(false);
+                let _ = tx.send(Msg::Ffmpeg(false));
+            }
+            // Warm up OS-native hardware H.264 encoder detection off the UI thread.
+            let dir = deps::ffmpeg_candidates().into_iter().next().map(|t| t.path);
+            let _ = deps::working_hw_h264(dir.as_deref());
         });
     }
 
     // ---------- download queue ----------
 
     fn enqueue(&mut self, info: &VideoInfo, choice: Choice) {
-        let job = Job::new(&info.url, &info.title, choice);
+        let mut job = Job::new(&info.url, &info.title, choice);
+        job.info_json = Some((info.raw.clone(), info.probed_at));
         self.add_job(job);
         self.pump();
     }
@@ -1260,6 +1456,7 @@ impl App {
         job.keep_transcript = self.settings.keep_transcripts;
         self.jobs.push(job);
         self.queue_scroll = 0;
+        self.persist_queue();
     }
 
     fn cancel(&mut self, id: u64) {
@@ -1274,8 +1471,68 @@ impl App {
         if self.focus == Focus::Cancel(id) {
             self.move_focus(true);
         }
+        self.persist_queue();
         self.pump();
         self.files_pump();
+    }
+
+    fn retry_job(&mut self, id: u64) {
+        let is_file = self.files.jobs.iter().any(|j| j.id == id);
+        let Some(job) = self.job_mut(id) else { return };
+        if !matches!(job.state, State::Failed | State::Cancelled) {
+            return;
+        }
+        job.state = State::Queued;
+        job.status = "Waiting".into();
+        job.fraction = Some(0.0);
+        job.speed = None;
+        job.eta = None;
+        job.error = None;
+        job.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if self.focus == Focus::Retry(id) {
+            self.focus = Focus::Cancel(id);
+        }
+        if is_file {
+            self.files_pump();
+        } else {
+            self.persist_queue();
+            self.pump();
+        }
+    }
+
+    fn open_job(&mut self, id: u64) {
+        let path = self.job_mut(id).and_then(|j| j.filepath.clone());
+        match path.filter(|p| Path::new(p).exists()) {
+            Some(p) => desktop::reveal(&p),
+            None => self.toasts.warn("That file is no longer at its saved path."),
+        }
+    }
+
+    fn clear_finished(&mut self) {
+        let files = self.tab == Tab::Files;
+        if files {
+            let before = self.files.jobs.len();
+            self.files.jobs.retain(|j| !j.state.finished());
+            if self.files.jobs.len() == before {
+                return self.bell();
+            }
+            self.files.scroll = 0;
+        } else {
+            let dir = self.settings.download_path();
+            let before = self.jobs.len();
+            for j in self.jobs.iter().filter(|j| j.state.finished()) {
+                runner::cleanup_stage(&dir, j);
+            }
+            self.jobs.retain(|j| !j.state.finished());
+            if self.jobs.len() == before {
+                return self.bell();
+            }
+            self.queue_scroll = 0;
+            self.persist_queue();
+        }
+        if matches!(self.focus, Focus::Retry(_) | Focus::OpenJob(_)) {
+            self.focus = Focus::None;
+        }
     }
 
     fn pump(&mut self) {
@@ -1292,11 +1549,16 @@ impl App {
             self.active.push(job.id);
             let job = job.clone();
             let dir = self.settings.download_path();
-            let cookies = self.settings.cookies_browser.clone();
+            let opts = runner::RunOptions {
+                cookies_browser: self.settings.cookies_browser.clone(),
+                concurrent_fragments: self.settings.concurrent_fragments.clamp(1, 16) as usize,
+                rate_limit: self.settings.rate_limit.clone(),
+                archive_path: self.settings.skip_downloaded.then(config::archive_path),
+            };
             let tx = self.tx.clone();
             super::spawn(move || {
                 let mut on_progress = throttled(tx.clone(), job.id);
-                let result = runner::run_job(&job, &dir, &mut on_progress, &cookies);
+                let result = runner::run_job_with(&job, &dir, &mut on_progress, &opts);
                 let _ = tx.send(Msg::Finished { id: job.id, result });
             });
         }
@@ -1310,6 +1572,12 @@ impl App {
         let is_file = self.files.jobs.iter().any(|j| j.id == id);
         let Some(job) = self.job_mut(id) else { return };
         match result {
+            Ok(path) if path == runner::SKIPPED_ARCHIVE => {
+                job.state = State::Done;
+                job.fraction = Some(1.0);
+                job.status = "Already downloaded".into();
+                job.filepath = None;
+            }
             Ok(path) => {
                 job.state = State::Done;
                 job.fraction = Some(1.0);
@@ -1329,7 +1597,7 @@ impl App {
             }
         }
         if is_file {
-            self.files.running = None;
+            self.files.active.retain(|&a| a != id);
             self.files_pump();
         } else {
             let cancelled = self.jobs.iter().any(|j| j.id == id && j.state == State::Cancelled);
@@ -1337,6 +1605,7 @@ impl App {
                 self.batch.push(id);
             }
             self.active.retain(|&a| a != id);
+            self.persist_queue();
             self.pump();
         }
         if self.focus == Focus::Cancel(id) {
@@ -1488,29 +1757,34 @@ impl App {
     }
 
     fn files_pump(&mut self) {
-        if self.files.running.is_some() {
-            return;
+        let base_limit = self.settings.parallel_downloads.clamp(1, 4) as usize;
+        // Fast lightweight image/audio batches benefit from at least 2 parallel workers.
+        let light = self.files.jobs.iter().any(|j| j.state == State::Queued && matches!(j.choice.kind.as_str(), "image" | "audio"));
+        let limit = if light { base_limit.max(2) } else { base_limit };
+        let hw_accel = self.settings.hw_accel;
+        while self.files.active.len() < limit {
+            let Some(job) = self.files.jobs.iter_mut().find(|j| j.state == State::Queued) else { break };
+            job.state = State::Preparing;
+            job.status = "Starting".into();
+            job.fraction = None;
+            self.files.active.push(job.id);
+            let job = job.clone();
+            let tx = self.tx.clone();
+            super::spawn(move || {
+                let info = job.file.clone().unwrap();
+                let dir = convert::ffmpeg_for(&job.choice.kind, &job.choice.fmt);
+                let mut on_progress = throttled(tx.clone(), job.id);
+                let result = local::run_convert_with(&info, &job.choice, &mut on_progress, &job.cancel, dir.as_deref(), hw_accel);
+                let _ = tx.send(Msg::Finished { id: job.id, result });
+            });
         }
-        let Some(job) = self.files.jobs.iter_mut().find(|j| j.state == State::Queued) else { return };
-        job.state = State::Preparing;
-        job.status = "Starting".into();
-        job.fraction = None;
-        self.files.running = Some(job.id);
-        let job = job.clone();
-        let tx = self.tx.clone();
-        super::spawn(move || {
-            let info = job.file.clone().unwrap();
-            let dir = convert::ffmpeg_for(&job.choice.kind, &job.choice.fmt);
-            let mut on_progress = throttled(tx.clone(), job.id);
-            let result = local::run_convert(&info, &job.choice, &mut on_progress, &job.cancel, dir.as_deref());
-            let _ = tx.send(Msg::Finished { id: job.id, result });
-        });
     }
 
     // ---------- drawing ----------
 
     pub fn render(&mut self, buf: &mut Buffer, area: Rect) {
         self.size = (area.width, area.height);
+        self.thumb_rect.set(None);
         let mut clicks = vec![];
         let t = self.theme;
         convert::CURRENT.with(|c| *c.borrow_mut() = t);
@@ -1581,6 +1855,9 @@ impl App {
             k("f", "browse", "browse", 8);
             k("r", "remove", "remove_file", 6);
             k("x", "cancel", "cancel_download", 7);
+            if self.files.jobs.iter().any(|j| j.state.finished()) {
+                k("k", "clear done", "clear_done", 5);
+            }
             k("o", "open", "reveal", 3);
             k("h", "history", "history", 4);
             if typing { k("tab", "use keys", "leave_url", 5) } else { k("esc", "file bar", "focus_url", 5) }
@@ -1597,6 +1874,9 @@ impl App {
                 k("e", "pick videos", "pick", 8);
             }
             k("x", "cancel", "cancel_download", 7);
+            if self.jobs.iter().any(|j| j.state.finished()) {
+                k("k", "clear done", "clear_done", 5);
+            }
             k("p", if self.paused { "resume" } else { "pause" }, "pause", 6);
             k("h", "history", "history", 5);
             k("w", "following", "following", 3);
@@ -1794,7 +2074,10 @@ impl App {
             }
             Card::Video(..) | Card::Playlist(_) => {
                 let thumb = Rect::new(x, y, 36.min(w), 9);
-                self.thumb.draw(p, thumb);
+                if self.modals.is_empty() {
+                    self.thumb_rect.set(Some(thumb));
+                }
+                self.thumb.draw_mode(p, thumb, self.modals.is_empty());
                 let dx = x + 39;
                 let dw = w.saturating_sub(39);
                 let (title, rows, hint) = match &self.card {
@@ -1806,7 +2089,11 @@ impl App {
                         if !info.extractor.is_empty() {
                             rows.push(("site", info.extractor.clone()));
                         }
-                        let hint = if preset.is_empty() { "best mp4 · pick a format".to_string() } else { format!("{preset} preset") };
+                        let hint = if preset.is_empty() {
+                            format!("{} · pick a format", self.settings.quick_choice().base_label().to_lowercase())
+                        } else {
+                            format!("{preset} preset")
+                        };
                         (info.title.clone(), rows, hint)
                     }
                     Card::Playlist(pl) => {
@@ -1903,19 +2190,29 @@ impl App {
             let ext = f.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_else(|| "FILE".into());
             kind = format!("{ext} → {kind}");
         }
-        let cancel_w = 8u16;
+        let action_w = 8u16;
         let kw = width(&kind) as u16;
         let right = x + w;
-        let cancel_x = right.saturating_sub(cancel_w);
-        let kind_x = cancel_x.saturating_sub(2 + kw);
+        let action_x = right.saturating_sub(action_w);
+        let kind_x = action_x.saturating_sub(2 + kw);
         let title_w = kind_x.saturating_sub(x + 2 + 2);
         p.text(x + 2, y, title_w, &job.title, bold(t.text));
         p.text(kind_x, y, kw, &kind, fg(t.primary));
         if !job.state.finished() {
             let focused = self.focus == Focus::Cancel(job.id);
             let style = if focused { Style::new().fg(t.bg.color()).bg(t.error.color()).add_modifier(Modifier::BOLD) } else if job.cancelled() { fg(t.disabled) } else { bold(t.muted) };
-            p.text(cancel_x, y, cancel_w, " cancel ", style);
-            p.click(Rect::new(cancel_x, y, cancel_w, 1), format!("cancel:{}", job.id));
+            p.text(action_x, y, action_w, " cancel ", style);
+            p.click(Rect::new(action_x, y, action_w, 1), format!("cancel:{}", job.id));
+        } else if matches!(job.state, State::Failed | State::Cancelled) {
+            let focused = self.focus == Focus::Retry(job.id);
+            let style = if focused { Style::new().fg(t.bg.color()).bg(t.primary.color()).add_modifier(Modifier::BOLD) } else { bold(t.primary) };
+            p.text(action_x, y, action_w, " retry  ", style);
+            p.click(Rect::new(action_x, y, action_w, 1), format!("retry:{}", job.id));
+        } else if job.state == State::Done && job.filepath.as_deref().is_some_and(|fp| !fp.is_empty()) {
+            let focused = self.focus == Focus::OpenJob(job.id);
+            let style = if focused { Style::new().fg(t.bg.color()).bg(t.success.color()).add_modifier(Modifier::BOLD) } else { bold(t.muted) };
+            p.text(action_x, y, action_w, "  open  ", style);
+            p.click(Rect::new(action_x, y, action_w, 1), format!("openjob:{}", job.id));
         }
         // Body: the bar, then what's happening.
         let by = y + 1;
@@ -1931,10 +2228,13 @@ impl App {
         let sx = x + 2 + bar_w + 2;
         let sw = (x + w).saturating_sub(sx);
         let status: Line<'static> = match job.state {
-            State::Done => Line::from(vec![
-                Span::styled("✓ Saved", bold(t.success)),
-                Span::styled(format!(" → {}", short_path(job.filepath.as_deref().unwrap_or(""))), fg(t.muted)),
-            ]),
+            State::Done => match job.filepath.as_deref() {
+                Some(fp) if !fp.is_empty() => Line::from(vec![
+                    Span::styled("✓ Saved", bold(t.success)),
+                    Span::styled(format!(" → {}", short_path(fp)), fg(t.muted)),
+                ]),
+                _ => Line::from(Span::styled("✓ Already downloaded (skipped)", bold(t.muted))),
+            },
             State::Cancelled => Line::from(Span::styled("Cancelled", fg(t.muted.over(t.bg, 0.6)))),
             _ if job.cancelled() => Line::from(Span::styled("Cancelling…", fg(t.muted.over(t.bg, 0.6)))),
             State::Failed => {
@@ -2007,7 +2307,7 @@ impl App {
             y += 1;
         }
         let _ = card_top;
-        self.draw_queue(p, x, y, w, bottom, &fp.jobs, "conversions", "converting", "Nothing yet. Conversions show up here.", fp.scroll, false, usize::from(fp.running.is_some()));
+        self.draw_queue(p, x, y, w, bottom, &fp.jobs, "conversions", "converting", "Nothing yet. Conversions show up here.", fp.scroll, false, fp.active.len());
     }
 }
 
@@ -2080,4 +2380,90 @@ pub fn describe(info: &FileInfo) -> String {
 fn unused(_: Rgb, _: Style) {
     let _ = on;
     let _ = wrap;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn tab_leaves_empty_url_bar_for_shortcuts() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(Settings::default(), tx, (100, 32));
+        assert!(app.typing());
+
+        // Tab leaves URL bar even when no video or jobs are loaded.
+        app.on_key(key(KeyCode::Tab));
+        assert!(!app.typing());
+        assert_eq!(app.focus, Focus::None);
+
+        // Single-key shortcut opens Settings instead of typing 's' into the URL field.
+        app.on_key(key(KeyCode::Char('s')));
+        assert_eq!(app.url.value, "");
+        assert_eq!(app.modals.len(), 1);
+
+        // Close Settings, then Tab returns to URL bar.
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.modals.is_empty());
+        app.on_key(key(KeyCode::Tab));
+        assert!(app.typing());
+        assert_eq!(app.focus, Focus::Url);
+    }
+
+    #[test]
+    fn tab_leaves_empty_file_bar_for_shortcuts() {
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(Settings::default(), tx, (100, 32));
+        app.show_tab(Tab::Files);
+        assert!(app.typing());
+        assert_eq!(app.focus, Focus::FileInput);
+
+        app.on_key(key(KeyCode::Tab));
+        assert!(!app.typing());
+        assert_eq!(app.focus, Focus::None);
+
+        // Esc returns focus to the file bar.
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.typing());
+        assert_eq!(app.focus, Focus::FileInput);
+    }
+
+    #[test]
+    fn batch_urls_and_youtube_search_and_queue_actions() {
+        let urls = extract_batch_urls("# comment\nhttps://youtu.be/aaa\n\nhttps://youtu.be/bbb\n");
+        assert_eq!(urls, vec!["https://youtu.be/aaa", "https://youtu.be/bbb"]);
+        assert!(extract_batch_urls("just one line").is_empty());
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(Settings::default(), tx, (100, 32));
+        // Plain text in URL bar submits to YouTube search modal.
+        app.url.set("lofi beats");
+        app.url_submitted();
+        assert_eq!(app.modals.len(), 1);
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.modals.is_empty());
+
+        // Failed job can be retried; finished job can be cleared with `k`.
+        let mut failed = Job::new("https://youtu.be/fail", "Failed Clip", Choice::new("video", "mp4", "best"));
+        failed.state = State::Failed;
+        failed.error = Some("network blip".into());
+        let fid = failed.id;
+        app.jobs.push(failed);
+        assert!(app.focus_chain().contains(&Focus::Retry(fid)));
+
+        let mut done = Job::new("https://youtu.be/ok", "Done Clip", Choice::new("video", "mp4", "best"));
+        done.state = State::Done;
+        done.filepath = Some("/tmp/done.mp4".into());
+        let did = done.id;
+        app.jobs.push(done);
+        assert!(app.focus_chain().contains(&Focus::OpenJob(did)));
+
+        app.clear_finished();
+        assert!(app.jobs.is_empty());
+    }
 }

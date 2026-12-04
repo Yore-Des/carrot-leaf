@@ -106,6 +106,7 @@ pub struct ConvertOptions {
     pub local: bool,
     pub note: Box<dyn Fn(&Choice) -> String>,
     pub note_for: Box<dyn Fn(&str, &str) -> String>,
+    pub quality_badge: Box<dyn Fn(&str, &str, &str) -> String>,
     pub missing: Box<dyn Fn(&str, &str) -> String>,
     pub extras: HashSet<&'static str>,
     pub duration: Option<f64>,
@@ -125,6 +126,7 @@ impl ConvertOptions {
             local: false,
             note: Box::new(|_| String::new()),
             note_for: Box::new(|_, f| link_note(f).into()),
+            quality_badge: Box::new(|_, _, _| String::new()),
             missing: Box::new(|_, _| String::new()),
             extras: HashSet::new(),
             duration: None,
@@ -138,6 +140,8 @@ pub fn for_video(info: &VideoInfo, where_: &str) -> ConvertOptions {
     let mut o = ConvertOptions::base(info.title.clone(), where_);
     let max = info.max_height;
     o.qualities = Box::new(move |kind, fmt| if kind == "video" { video_qualities(fmt, max) } else { audio_qualities(fmt) });
+    let info_badge = info.clone();
+    o.quality_badge = Box::new(move |kind, fmt, q| crate::engine::probe::format_badge(&info_badge, kind, fmt, q));
     o.extras = HashSet::from([SUBTITLES, NORMALIZE]);
     if info.duration.is_some() {
         o.extras.insert(CLIP);
@@ -593,7 +597,10 @@ impl Dialog for ConvertDialog {
         let mut y = r.y;
         let mut focus_y = y;
         // Title.
-        p.line(x, y, w, Line::from(vec![Span::styled("Convert", bold(t.text)), Span::styled(format!("  {}", self.opts.title), fg(t.muted))]), Align::Left);
+        let esc_w = 12u16;
+        p.line(x, y, w.saturating_sub(esc_w + 2), Line::from(vec![Span::styled("Convert", bold(t.text)), Span::styled(format!("  {}", self.opts.title), fg(t.muted))]), Align::Left);
+        p.line(x, y, w, Line::from(Span::styled("esc to close", fg(t.muted))), Align::Right);
+        p.click(Rect::new(x + w.saturating_sub(esc_w), y, esc_w.min(w), 1), "cancel");
         y += 2;
         // Presets.
         p.text(x, y, 10, "Presets", fg(t.muted));
@@ -669,8 +676,11 @@ impl Dialog for ConvertDialog {
                 .iter()
                 .map(|q| {
                     let (label, note) = quality_label(kind, q, fmt, self.opts.local);
+                    let badge = (self.opts.quality_badge)(kind, fmt, q);
                     let mut spans = vec![Span::styled(label, fg(t.text))];
-                    if !note.is_empty() {
+                    if !badge.is_empty() {
+                        spans.push(Span::styled(format!("  {badge}"), fg(t.muted)));
+                    } else if !note.is_empty() {
                         spans.push(Span::styled(format!("  {note}"), fg(t.muted)));
                     }
                     Line::from(spans)
