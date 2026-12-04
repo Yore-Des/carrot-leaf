@@ -55,7 +55,8 @@ Carrot then fetches it in the background the first time you open it.
 ## Quick start
 
 1. Run `carrot`.
-2. Paste a link. The title, length, upload date and thumbnail appear.
+2. Paste a link. The title, length, upload date and thumbnail appear. Or type a few words
+   and press `enter` to search YouTube.
 3. Press `tab`, then `d` for the best MP4 or `c` to choose a format.
 
 > [!TIP]
@@ -72,6 +73,7 @@ Carrot then fetches it in the background the first time you open it.
 | `e` | Pick which videos of a playlist or channel to get |
 | `v` | Load the link Carrot found on your clipboard |
 | `x` | Cancel the current download |
+| `k` | Clear finished downloads from the list |
 | `p` | Pause the queue. Running downloads finish, waiting ones hold |
 | **Your library** | |
 | `h` | History of everything you've saved |
@@ -81,7 +83,7 @@ Carrot then fetches it in the background the first time you open it.
 | `o` | Show the last download in Finder or Explorer |
 | **App** | |
 | `ctrl+t` | Switch between Download and Convert files |
-| `s` | Settings: download folder, file names, cookies |
+| `s` | Settings: download folder, file names, speed, cookies and more |
 | `t` | Pick a theme |
 | `l` | List supported sites, or paste a link to check it |
 | `u` | Update yt-dlp |
@@ -93,9 +95,25 @@ Carrot then fetches it in the background the first time you open it.
 
 - Paste the next link while one downloads. Downloads run one at a time, or up to four at
   once if you set that in Settings.
+- Paste several links at once, one per line, or drop in a `.txt` file of links, and they all
+  queue.
+- Failed or cancelled downloads get a **retry** button, finished ones an **open** button.
+  A retry resumes partly downloaded files.
+- Unfinished downloads come back the next time you open Carrot.
 - When Carrot is in the background and the queue finishes, you get a system notification.
 - Copy a link anywhere and switch back to Carrot. It offers the link, and `v` loads it.
   You can turn this off in Settings.
+
+### Speed and quality
+
+- The Convert dialog shows an estimated size next to each quality, plus the codec, and
+  60fps or HDR where the video has them.
+- In Settings you can set how many streams each download uses (4 by default), cap the
+  download speed, choose what `d` saves (MP4, MKV, MP3 or M4A), and skip videos you've
+  already downloaded.
+- Converting to H.264 uses your graphics hardware when it works, and falls back to the CPU
+  when it doesn't. You can turn this off in Settings.
+- Kitty, Ghostty, WezTerm and iTerm2 show the thumbnail as a full-resolution image.
 
 ### Playlists and channels
 

@@ -576,12 +576,25 @@ fn strs(a: &[&str]) -> Vec<String> {
 
 /// ffmpeg arguments (without the executable) that turn `info` into `out`.
 pub fn build_ffmpeg_args(info: &FileInfo, choice: &Choice, out: &Path, has: HasEncoder) -> Result<Vec<String>, String> {
+    build_ffmpeg_args_with(info, choice, out, has, None)
+}
+
+/// Same as `build_ffmpeg_args`, optionally using an OS-native hardware H.264 encoder when re-encoding.
+pub fn build_ffmpeg_args_with(info: &FileInfo, choice: &Choice, out: &Path, has: HasEncoder, hw: Option<deps::HwEncoder>) -> Result<Vec<String>, String> {
+    let use_hw = hw.filter(|_| {
+        choice.kind == "video"
+            && !video_copy(info, choice).0
+            && video_target(&choice.fmt).encode == X264
+    });
     let mut args = strs(&["-hide_banner", "-nostdin", "-y"]);
+    if let Some(enc) = use_hw {
+        args.extend(strs(enc.pre_input));
+    }
     args.extend(clip_args(info, choice));
     args.push("-i".into());
     args.push(info.path.to_string_lossy().into());
     match choice.kind.as_str() {
-        "video" => args.extend(video_args(info, choice, has)),
+        "video" => args.extend(video_args(info, choice, has, use_hw)),
         "audio" => args.extend(audio_args(info, choice, has)),
         "image" => args.extend(image_args(choice, has)?),
         "frames" => {
@@ -631,7 +644,7 @@ fn seconds(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn video_args(info: &FileInfo, choice: &Choice, has: HasEncoder) -> Vec<String> {
+fn video_args(info: &FileInfo, choice: &Choice, has: HasEncoder, hw: Option<deps::HwEncoder>) -> Vec<String> {
     let t = video_target(&choice.fmt);
     if t.animated {
         let height = if choice.quality.chars().all(|c| c.is_ascii_digit()) && !choice.quality.is_empty() { choice.quality.clone() } else { "480".into() };
@@ -650,11 +663,24 @@ fn video_args(info: &FileInfo, choice: &Choice, has: HasEncoder) -> Vec<String> 
             a.extend(strs(&["-tag:v", "hvc1"]));
         }
     } else {
+        let mut vf_parts: Vec<String> = vec![];
         if let Some(h) = scale_height(info, choice) {
-            a.push("-vf".into());
-            a.push(format!("scale='if(gt(iw,ih),-2,{h})':'if(gt(iw,ih),{h},-2)'"));
+            vf_parts.push(format!("scale='if(gt(iw,ih),-2,{h})':'if(gt(iw,ih),{h},-2)'"));
         }
-        a.extend(strs(t.encode));
+        if let Some(enc) = hw {
+            if !enc.vf_suffix.is_empty() {
+                vf_parts.push(enc.vf_suffix.into());
+            }
+        }
+        if !vf_parts.is_empty() {
+            a.push("-vf".into());
+            a.push(vf_parts.join(","));
+        }
+        if let Some(enc) = hw {
+            a.extend(strs(enc.encode));
+        } else {
+            a.extend(strs(t.encode));
+        }
     }
     if info.audio.is_some() {
         if let Some(audio) = t.audio {
@@ -803,7 +829,20 @@ pub fn refine_audio(
 // ---------- running it ----------
 
 /// Convert `info` per `choice`. Blocks; returns the path of the new file or folder.
+#[allow(dead_code)]
 pub fn run_convert(info: &FileInfo, choice: &Choice, on_progress: &mut dyn FnMut(Progress), cancel: &Cancel, ffmpeg_dir: Option<&str>) -> Result<String, String> {
+    run_convert_with(info, choice, on_progress, cancel, ffmpeg_dir, true)
+}
+
+/// Same as `run_convert`, with explicit control over OS-native hardware encoding (falls back to CPU automatically on error).
+pub fn run_convert_with(
+    info: &FileInfo,
+    choice: &Choice,
+    on_progress: &mut dyn FnMut(Progress),
+    cancel: &Cancel,
+    ffmpeg_dir: Option<&str>,
+    hw_accel: bool,
+) -> Result<String, String> {
     let has = |name: &str| ffmpeg_dir.is_none_or(|d| deps::ffmpeg_has_encoder(d, name));
     let folder = info.path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let work = tempfile::Builder::new().prefix(".carrot-leaf-").tempdir_in(&folder).map_err(|e| e.to_string())?;
@@ -814,11 +853,32 @@ pub fn run_convert(info: &FileInfo, choice: &Choice, on_progress: &mut dyn FnMut
     if choice.kind == "image" {
         convert_image(info, choice, &out, work.path(), &has, ffmpeg_dir, on_progress, cancel)?;
     } else {
-        let args = build_ffmpeg_args(info, choice, &out, &has)?;
         let fast = is_fast_copy(info, choice);
-        let label = if fast { "Copying" } else { "Converting" };
-        on_progress(Progress::new(State::Converting, label, None));
-        run_ffmpeg(clip_duration(info, choice), &args, ffmpeg_dir, on_progress, cancel, label)?;
+        let hw = if hw_accel && !fast && choice.kind == "video" && video_target(&choice.fmt).encode == X264 {
+            deps::working_hw_h264(ffmpeg_dir)
+        } else {
+            None
+        };
+        let label = if fast {
+            "Copying".to_string()
+        } else if let Some(enc) = hw {
+            format!("Converting ({})", enc.label)
+        } else {
+            "Converting".to_string()
+        };
+        on_progress(Progress::new(State::Converting, &label, None));
+        let args = build_ffmpeg_args_with(info, choice, &out, &has, hw)?;
+        let res = run_ffmpeg(clip_duration(info, choice), &args, ffmpeg_dir, on_progress, cancel, &label);
+        if let Err(e) = res {
+            if hw.is_some() && e != CANCELLED {
+                let _ = std::fs::remove_file(&out);
+                on_progress(Progress::new(State::Converting, "Converting (CPU fallback)", None));
+                let cpu_args = build_ffmpeg_args_with(info, choice, &out, &has, None)?;
+                run_ffmpeg(clip_duration(info, choice), &cpu_args, ffmpeg_dir, on_progress, cancel, "Converting")?;
+            } else {
+                return Err(e);
+            }
+        }
         if choice.kind == "frames" && std::fs::read_dir(&out).map(|mut d| d.next().is_none()).unwrap_or(true) {
             return Err("ffmpeg finished but wrote no frames.".into());
         }
@@ -1028,5 +1088,30 @@ mod tests {
         assert_eq!(output_name(&i, &c), "clip 1m30s-end.mp4");
         assert_eq!(LOCAL_VIDEO_FORMATS.len() + LOCAL_AUDIO_FORMATS.len() + LOCAL_IMAGE_FORMATS.len(), 51);
         assert_eq!(qualities_for(&i, "video", "webm"), vec!["best", "720", "480", "360"]);
+    }
+
+    #[test]
+    fn hw_encoder_args_and_fast_copy_skip() {
+        let hw = deps::HwEncoder {
+            name: "h264_vaapi",
+            label: "VA-API",
+            pre_input: &["-vaapi_device", "/dev/dri/renderD128"],
+            vf_suffix: "format=nv12,hwupload",
+            encode: &["-c:v", "h264_vaapi", "-qp", "21"],
+        };
+        // Re-encode (scale to 360p) uses pre_input, combined vf, and hw encoder.
+        let i = video("h264", "aac");
+        let a = build_ffmpeg_args_with(&i, &Choice::new("video", "mp4", "360"), Path::new("/tmp/o.mp4"), &any_encoder, Some(hw)).unwrap();
+        let dev_pos = a.iter().position(|x| x == "-vaapi_device").unwrap();
+        let in_pos = a.iter().position(|x| x == "-i").unwrap();
+        assert!(dev_pos < in_pos, "pre_input must precede -i");
+        assert!(a.iter().any(|x| x.contains("format=nv12,hwupload")));
+        assert!(a.contains(&"h264_vaapi".to_string()));
+        assert!(!a.contains(&"libx264".to_string()));
+
+        // Fast-copy skips hw encoder completely.
+        let c = build_ffmpeg_args_with(&i, &Choice::new("video", "mp4", "best"), Path::new("/tmp/o.mp4"), &any_encoder, Some(hw)).unwrap();
+        assert!(!c.contains(&"-vaapi_device".to_string()));
+        assert!(c.windows(2).any(|w| w == ["-c:v", "copy"]));
     }
 }

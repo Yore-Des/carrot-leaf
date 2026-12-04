@@ -252,19 +252,29 @@ fn get(a: GetArgs, mut extras: Extras) -> i32 {
             Ok(Probed::Video(info)) => {
                 let mut job = Job::new(&info.url, &info.title, choice.clone());
                 job.template = template.clone();
+                job.info_json = Some((info.raw, info.probed_at));
                 jobs.push(job);
             }
         }
     }
     let total = jobs.len();
+    let run_opts = runner::RunOptions {
+        cookies_browser: cookies,
+        concurrent_fragments: settings.concurrent_fragments.clamp(1, 16) as usize,
+        rate_limit: settings.rate_limit.clone(),
+        archive_path: settings.skip_downloaded.then(config::archive_path),
+    };
     for (n, mut job) in jobs.into_iter().enumerate() {
         job.keep_transcript = settings.keep_transcripts;
         let label = if total > 1 { format!("[{}/{total}] {}", n + 1, job.title) } else { job.title.clone() };
         let mut printer = Printer::new(a.shared.quiet, &label);
-        match runner::run_job(&job, &out, &mut |p| printer.show(&p), &cookies) {
+        match runner::run_job_with(&job, &out, &mut |p| printer.show(&p), &run_opts) {
             Err(e) => {
                 printer.fail(&job.title, &e);
                 failed += 1;
+            }
+            Ok(path) if path == runner::SKIPPED_ARCHIVE => {
+                printer.done(&format!("· {} (already downloaded)", job.title));
             }
             Ok(path) => {
                 printer.done(&format!("✓ {}", job.title));
@@ -285,6 +295,7 @@ fn kind_for(info: &FileInfo, fmt: &str, frames: bool) -> Option<&'static str> {
 }
 
 fn convert(a: ConvertArgs, mut extras: Extras) -> i32 {
+    let settings = config::load();
     let fmt = a.format.to_lowercase().trim_start_matches('.').to_string();
     extras.strip_metadata = a.strip_metadata;
     extras.max_kb = a.max_kb;
@@ -324,7 +335,7 @@ fn convert(a: ConvertArgs, mut extras: Extras) -> i32 {
             .or(dirs.first())
             .cloned();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        match local::run_convert(&info, &choice, &mut |p| printer.show(&p), &cancel, ffmpeg_dir.as_deref()) {
+        match local::run_convert_with(&info, &choice, &mut |p| printer.show(&p), &cancel, ffmpeg_dir.as_deref(), settings.hw_accel) {
             Err(e) => {
                 printer.fail(&name, &e);
                 failed += 1;

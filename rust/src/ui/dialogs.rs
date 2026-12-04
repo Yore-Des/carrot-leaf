@@ -3,9 +3,9 @@
 
 use super::convert::{inner, panel};
 use super::draw::{bold, fg, wrap, Align, Painter};
-use super::fmt::short_path;
+use super::fmt::{human_size, short_path};
 use super::theme;
-use super::widgets::{action_buttons, chip, toggle, Edit, ListState, TextInput};
+use super::widgets::{action_buttons, chip, loading_dots, toggle, Edit, ListState, TextInput};
 use super::{Cx, Dialog, Msg, Out, Res};
 use crate::config::Settings;
 use crate::engine::options::{template_error, template_preview, time_text, TEMPLATE_FIELDS};
@@ -27,7 +27,14 @@ fn press(k: &KeyEvent) -> bool {
 
 fn title(p: &mut Painter, x: u16, y: u16, w: u16, main: &str, rest: &str) {
     let t = p.t;
-    p.line(x, y, w, Line::from(vec![Span::styled(main.to_string(), bold(t.text)), Span::styled(format!("  {rest}"), fg(t.muted))]), Align::Left);
+    let esc_w = 12u16;
+    let show_esc = w > 30;
+    let left_w = if show_esc { w.saturating_sub(esc_w + 2) } else { w };
+    p.line(x, y, left_w, Line::from(vec![Span::styled(main.to_string(), bold(t.text)), Span::styled(format!("  {rest}"), fg(t.muted))]), Align::Left);
+    if show_esc {
+        p.line(x, y, w, Line::from(Span::styled("esc to close", fg(t.muted))), Align::Right);
+        p.click(Rect::new(x + w.saturating_sub(esc_w), y, esc_w, 1), "modal:close");
+    }
 }
 
 fn help_line(p: &mut Painter, x: u16, y: u16, w: u16, keys: &[(&str, &str)]) {
@@ -55,6 +62,22 @@ fn framed_list(p: &mut Painter, r: Rect, list: &ListState, rows: Vec<Line<'stati
 // ---------- settings ----------
 
 const PARALLEL: [(&str, i64); 4] = [("One at a time", 1), ("2 at once", 2), ("3 at once", 3), ("4 at once", 4)];
+const FRAGMENTS: [(&str, i64); 4] = [("1× stream", 1), ("4× streams", 4), ("8× streams", 8), ("16× streams", 16)];
+const QUICK_PRESETS: [(&str, &str); 6] = [
+    ("MP4 · best", ""),
+    ("MP4 · 1080p", "mp4:1080"),
+    ("MP4 · 720p", "mp4:720"),
+    ("MKV · best", "mkv:best"),
+    ("MP3 · best", "mp3:best"),
+    ("M4A · best", "m4a:best"),
+];
+const RATE_LIMITS: [(&str, &str); 5] = [
+    ("Unlimited", ""),
+    ("5 MB/s", "5M"),
+    ("10 MB/s", "10M"),
+    ("25 MB/s", "25M"),
+    ("50 MB/s", "50M"),
+];
 pub const BROWSERS: [(&str, &str); 8] = [
     ("Chrome", "chrome"),
     ("Firefox", "firefox"),
@@ -70,27 +93,46 @@ pub const BROWSERS: [(&str, &str); 8] = [
 enum SF {
     Folder,
     Browse,
-    Tree,
     Template,
     Parallel,
+    Fragments,
+    Quick,
+    Rate,
     Clipboard,
     Notify,
     Transcripts,
+    HwAccel,
+    Archive,
     Cookies,
     Save,
     Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dropdown {
+    Parallel,
+    Fragments,
+    Quick,
+    Rate,
+    Cookies,
 }
 
 pub struct SettingsDialog {
     s: Settings,
     folder: TextInput,
     template: TextInput,
-    tree: Option<DirTree>,
     parallel: usize,
+    fragments: usize,
+    quick: usize,
+    rate: usize,
     cookies: usize,
+    open: Option<Dropdown>,
+    menu_index: usize,
     clipboard: bool,
     notify: bool,
     keep: bool,
+    hw_accel: bool,
+    skip_downloaded: bool,
     error: String,
     focus: SF,
 }
@@ -98,31 +140,104 @@ pub struct SettingsDialog {
 impl SettingsDialog {
     pub fn new(s: &Settings) -> Self {
         let parallel = PARALLEL.iter().position(|p| p.1 == s.parallel_downloads).unwrap_or(0);
+        let fragments = FRAGMENTS.iter().position(|f| f.1 == s.concurrent_fragments).unwrap_or(1);
+        let quick = QUICK_PRESETS.iter().position(|q| q.1 == s.quick_preset).unwrap_or(0);
+        let rate = RATE_LIMITS.iter().position(|r| r.1 == s.rate_limit).unwrap_or(0);
         let cookies = BROWSERS.iter().position(|b| b.1 == s.cookies_browser).map(|i| i + 1).unwrap_or(0);
         SettingsDialog {
             folder: TextInput::new(&s.download_dir, ""),
             template: TextInput::new(&s.filename_template, ""),
-            tree: None,
             parallel,
+            fragments,
+            quick,
+            rate,
             cookies,
+            open: None,
+            menu_index: 0,
             clipboard: s.watch_clipboard,
             notify: s.notify_when_done,
             keep: s.keep_transcripts,
+            hw_accel: s.hw_accel,
+            skip_downloaded: s.skip_downloaded,
             error: String::new(),
             focus: SF::Folder,
             s: s.clone(),
         }
     }
     fn order(&self) -> Vec<SF> {
-        let mut v = vec![SF::Folder, SF::Browse];
-        if self.tree.is_some() {
-            v.push(SF::Tree);
-        }
-        v.extend([SF::Template, SF::Parallel, SF::Clipboard, SF::Notify, SF::Transcripts, SF::Cookies, SF::Save, SF::Cancel]);
-        v
+        vec![
+            SF::Folder,
+            SF::Browse,
+            SF::Template,
+            SF::Parallel,
+            SF::Fragments,
+            SF::Quick,
+            SF::Rate,
+            SF::Clipboard,
+            SF::Notify,
+            SF::Transcripts,
+            SF::HwAccel,
+            SF::Archive,
+            SF::Cookies,
+            SF::Save,
+            SF::Cancel,
+        ]
     }
     fn cookie_label(&self) -> &'static str {
         if self.cookies == 0 { "Off" } else { BROWSERS[self.cookies - 1].0 }
+    }
+    fn dropdown_items(&self, dd: Dropdown) -> Vec<&'static str> {
+        match dd {
+            Dropdown::Parallel => PARALLEL.iter().map(|p| p.0).collect(),
+            Dropdown::Fragments => FRAGMENTS.iter().map(|f| f.0).collect(),
+            Dropdown::Quick => QUICK_PRESETS.iter().map(|q| q.0).collect(),
+            Dropdown::Rate => RATE_LIMITS.iter().map(|r| r.0).collect(),
+            Dropdown::Cookies => std::iter::once("Off").chain(BROWSERS.iter().map(|b| b.0)).collect(),
+        }
+    }
+    fn dropdown_selected(&self, dd: Dropdown) -> usize {
+        match dd {
+            Dropdown::Parallel => self.parallel,
+            Dropdown::Fragments => self.fragments,
+            Dropdown::Quick => self.quick,
+            Dropdown::Rate => self.rate,
+            Dropdown::Cookies => self.cookies,
+        }
+    }
+    fn open_dropdown(&mut self, dd: Dropdown) {
+        self.open = Some(dd);
+        self.menu_index = self.dropdown_selected(dd);
+    }
+    fn toggle_dropdown(&mut self, dd: Dropdown) {
+        if self.open == Some(dd) {
+            self.open = None;
+        } else {
+            self.open_dropdown(dd);
+        }
+    }
+    fn commit_dropdown(&mut self, dd: Dropdown, idx: usize) {
+        match dd {
+            Dropdown::Parallel if idx < PARALLEL.len() => self.parallel = idx,
+            Dropdown::Fragments if idx < FRAGMENTS.len() => self.fragments = idx,
+            Dropdown::Quick if idx < QUICK_PRESETS.len() => self.quick = idx,
+            Dropdown::Rate if idx < RATE_LIMITS.len() => self.rate = idx,
+            Dropdown::Cookies if idx <= BROWSERS.len() => self.cookies = idx,
+            _ => {}
+        }
+        self.open = None;
+    }
+    fn browse_start(&self) -> PathBuf {
+        let raw = self.folder.value.trim();
+        if !raw.is_empty() {
+            let p = crate::config::expand_user(raw);
+            if p.is_dir() {
+                return p;
+            }
+            if let Some(parent) = p.parent().filter(|parent| parent.is_dir()) {
+                return parent.to_path_buf();
+            }
+        }
+        dirs::home_dir().unwrap_or_default()
     }
     fn save(&mut self) -> Out {
         let raw = self.folder.value.trim().to_string();
@@ -145,29 +260,30 @@ impl SettingsDialog {
         s.cookies_browser = if self.cookies == 0 { String::new() } else { BROWSERS[self.cookies - 1].1.into() };
         s.filename_template = template;
         s.parallel_downloads = PARALLEL[self.parallel].1;
+        s.concurrent_fragments = FRAGMENTS[self.fragments].1;
+        s.quick_preset = QUICK_PRESETS[self.quick].1.into();
+        s.rate_limit = RATE_LIMITS[self.rate].1.into();
         s.watch_clipboard = self.clipboard;
         s.notify_when_done = self.notify;
         s.keep_transcripts = self.keep;
+        s.hw_accel = self.hw_accel;
+        s.skip_downloaded = self.skip_downloaded;
         Out::Close(Some(Res::Settings(Box::new(s))))
     }
     fn activate(&mut self, f: SF, back: bool) -> Out {
+        let step = |cur: usize, len: usize| if back { (cur + len - 1) % len } else { (cur + 1) % len };
         match f {
-            SF::Browse => {
-                if self.tree.is_some() {
-                    self.tree = None;
-                } else {
-                    self.tree = Some(DirTree::new(dirs::home_dir().unwrap_or_default(), true));
-                    self.focus = SF::Tree;
-                }
-            }
-            SF::Parallel => self.parallel = if back { (self.parallel + 3) % 4 } else { (self.parallel + 1) % 4 },
-            SF::Cookies => {
-                let n = BROWSERS.len() + 1;
-                self.cookies = if back { (self.cookies + n - 1) % n } else { (self.cookies + 1) % n };
-            }
+            SF::Browse => return Out::Push(Box::new(FilePicker::new(self.browse_start(), true))),
+            SF::Parallel => self.parallel = step(self.parallel, PARALLEL.len()),
+            SF::Fragments => self.fragments = step(self.fragments, FRAGMENTS.len()),
+            SF::Quick => self.quick = step(self.quick, QUICK_PRESETS.len()),
+            SF::Rate => self.rate = step(self.rate, RATE_LIMITS.len()),
+            SF::Cookies => self.cookies = step(self.cookies, BROWSERS.len() + 1),
             SF::Clipboard => self.clipboard = !self.clipboard,
             SF::Notify => self.notify = !self.notify,
             SF::Transcripts => self.keep = !self.keep,
+            SF::HwAccel => self.hw_accel = !self.hw_accel,
+            SF::Archive => self.skip_downloaded = !self.skip_downloaded,
             SF::Save => return self.save(),
             SF::Cancel => return Out::Close(None),
             _ => {}
@@ -176,104 +292,317 @@ impl SettingsDialog {
     }
 }
 
-fn select(p: &mut Painter, x: u16, y: u16, w: u16, label: &str, focused: bool, id: &str) {
+const COOKIE_NOTE: &str = "Reads that browser's YouTube login for age-restricted or members-only videos. macOS may show a Keychain prompt.";
+
+fn select(p: &mut Painter, x: u16, y: u16, w: u16, label: &str, focused: bool, open: bool, id: &str) {
     let t = p.t;
-    let bg = if focused { t.primary.over(t.bg, 0.25) } else { t.panel };
+    let bg = if focused || open { t.primary.over(t.bg, 0.25) } else { t.panel };
     p.fill(Rect::new(x, y, w, 1), bg);
     p.text(x + 1, y, w.saturating_sub(4), label, Style::new().fg(t.text.color()).bg(bg.color()));
-    p.text(x + w.saturating_sub(2), y, 1, "▼", Style::new().fg(t.muted.color()).bg(bg.color()));
+    let arrow = if open { "▲" } else { "▼" };
+    let arrow_style = if focused || open { bold(t.primary).bg(bg.color()) } else { Style::new().fg(t.muted.color()).bg(bg.color()) };
+    p.text(x + w.saturating_sub(2), y, 1, arrow, arrow_style);
     p.click(Rect::new(x, y, w, 1), id.to_string());
+}
+
+fn draw_dropdown_menu(p: &mut Painter, bounds: Rect, x: u16, trigger_y: u16, w: u16, items: &[&str], selected: usize, active: usize) {
+    let t = p.t;
+    if w < 6 || bounds.height < 4 || items.is_empty() {
+        return;
+    }
+    let menu_h = (items.len() as u16 + 2).min(bounds.height.saturating_sub(1));
+    let below = bounds.bottom().saturating_sub(trigger_y + 1);
+    let menu_y = if below >= menu_h {
+        trigger_y + 1
+    } else if trigger_y.saturating_sub(bounds.y) >= menu_h {
+        trigger_y - menu_h
+    } else {
+        bounds.bottom().saturating_sub(menu_h).max(bounds.y)
+    };
+    let rect = Rect::new(x, menu_y, w, menu_h);
+    p.clear(rect, t.panel);
+    p.border(rect, true, t.primary, "", fg(t.primary));
+    p.click(rect, "dd:frame");
+
+    let vis = (menu_h.saturating_sub(2)) as usize;
+    let offset = if active >= vis { active + 1 - vis } else { 0 };
+    let inner_x = rect.x + 1;
+    let inner_w = rect.width.saturating_sub(2);
+    for (row, i) in (offset..(offset + vis).min(items.len())).enumerate() {
+        let ry = rect.y + 1 + row as u16;
+        let is_active = i == active;
+        let is_selected = i == selected;
+        let bg = if is_active { t.primary } else { t.panel };
+        p.fill(Rect::new(inner_x, ry, inner_w, 1), bg);
+        let check = if is_selected { " ✓ " } else { "   " };
+        let (check_style, label_style) = if is_active {
+            (bold(t.bg).bg(bg.color()), bold(t.bg).bg(bg.color()))
+        } else if is_selected {
+            (bold(t.primary).bg(bg.color()), bold(t.text).bg(bg.color()))
+        } else {
+            (Style::new().fg(t.muted.color()).bg(bg.color()), Style::new().fg(t.text.color()).bg(bg.color()))
+        };
+        let line = Line::from(vec![Span::styled(check, check_style), Span::styled(items[i].to_string(), label_style)]);
+        p.line(inner_x, ry, inner_w, line, Align::Left);
+        p.click(Rect::new(inner_x, ry, inner_w, 1), format!("dd:{i}"));
+    }
+}
+
+fn settings_label(p: &mut Painter, x: u16, y: u16, w: u16, text: &str) {
+    p.line(x, y, w, Line::from(Span::styled(text.to_string(), fg(p.t.muted))), Align::Right);
+}
+
+fn settings_divider(p: &mut Painter, x: u16, y: u16, w: u16) {
+    p.text(x, y, w, &p.t.look.rule.repeat(w as usize), fg(p.t.panel));
+}
+
+fn settings_buttons(p: &mut Painter, x: u16, y: u16, w: u16, focused: Option<usize>) {
+    let t = p.t;
+    let gap = 2u16;
+    let bw = 16u16.min(w.saturating_sub(gap) / 2);
+    let total = bw * 2 + gap;
+    let bx = x + w.saturating_sub(total) / 2;
+    for (i, (label, id, primary)) in [("Save", "save", true), ("Cancel", "cancel", false)].into_iter().enumerate() {
+        let rx = bx + i as u16 * (bw + gap);
+        let is_focus = focused == Some(i);
+        let (fill, text) = match (primary, is_focus, id == "cancel") {
+            (true, true, _) => (t.primary_l2, t.bg),
+            (true, false, _) => (t.primary, t.bg),
+            (false, true, true) => (t.error.over(t.bg, 0.7), t.bg),
+            (false, true, false) => (t.panel_l2, t.fg),
+            (false, false, _) => (t.panel, t.fg),
+        };
+        let r = Rect::new(rx, y, bw, 1);
+        p.fill(r, fill);
+        p.line(rx, y, bw, Line::from(Span::styled(label, bold(text).bg(fill.color()))), Align::Center);
+        p.click(r, id.to_string());
+    }
+}
+
+impl SettingsDialog {
+    fn grid(w: u16) -> (u16, u16) {
+        let label_w = 15u16.min(w.saturating_sub(24));
+        let ctrl_w = w.saturating_sub(label_w + 2);
+        (label_w, ctrl_w)
+    }
 }
 
 impl Dialog for SettingsDialog {
     fn width(&self) -> u16 {
-        76
+        82
     }
     fn content_height(&self, w: u16) -> u16 {
-        let tree = if self.tree.is_some() { 12 } else { 0 };
-        let err = if self.error.is_empty() { 0 } else { 1 };
-        let preview = 2 + (wrap(vec![Span::raw(self.fields_text())], w as usize).len() as u16).saturating_sub(1);
-        2 + 1 + 1 + tree + err + 1 + 1 + 1 + preview + 1 + 3 + 1 + 1 + 1 + 2 + 1 + 3
+        let (_, cw) = Self::grid(w);
+        let free_row = if self.error.is_empty() && crate::config::free_space(&crate::config::expand_user(self.folder.value.trim())).is_none() { 0 } else { 1 };
+        let problem = template_error(&self.template.value);
+        let preview = if !problem.is_empty() {
+            1
+        } else {
+            1 + wrap(vec![Span::raw(self.fields_text())], cw as usize).len().min(3) as u16
+        };
+        let cookie_note = wrap(vec![Span::raw(COOKIE_NOTE)], cw as usize).len().min(3) as u16;
+        // Header (3) + Storage (1 + free_row + 1 + 1 + preview + 3) + Behavior (1 + 1 + 1 + 1 + 5 + 3) + Cookies (1 + cookie_note + 1) + Buttons (1)
+        3 + (1 + free_row + 1 + 1 + preview + 3) + 12 + (1 + cookie_note + 1) + 1
     }
     fn draw(&self, p: &mut Painter, r: Rect) -> u16 {
         let t = p.t;
         let (x, w) = (r.x, r.width);
+        let (label_w, cw) = Self::grid(w);
+        let cx = x + label_w + 2;
+        let dim = fg(t.muted.over(t.bg, 0.6));
         let mut y = r.y;
         let mut fy = y;
+
+        // Clicking empty space inside the dialog dismisses any open dropdown.
+        p.click(r, "bg");
+
+        // Header
         p.text(x, y, w, "Settings", bold(t.text));
-        y += 2;
-        p.text(x, y, w, "Save downloads to", fg(t.muted));
+        p.line(x, y, w, Line::from(Span::styled("esc to close", fg(t.muted))), Align::Right);
+        p.click(Rect::new(x + w.saturating_sub(12), y, 12.min(w), 1), "cancel");
         y += 1;
+        settings_divider(p, x, y, w);
+        y += 2;
+
+        // Group 1: Storage
+        settings_label(p, x, y, label_w, "Save to");
         let bw = 10u16;
-        field(p, x, y, w - bw - 1, &self.folder, self.focus == SF::Folder, "folder");
-        let style = if self.focus == SF::Browse { Style::new().fg(t.bg.color()).bg(t.primary.color()).add_modifier(Modifier::BOLD) } else { Style::new().fg(t.fg.color()).bg(t.panel.color()) };
-        p.text(x + w - bw, y, bw, "  Browse  ", style);
-        p.click(Rect::new(x + w - bw, y, bw, 1), "browse");
+        field(p, cx, y, cw.saturating_sub(bw + 1), &self.folder, self.focus == SF::Folder, "folder");
+        let browse_style = if self.focus == SF::Browse {
+            Style::new().fg(t.bg.color()).bg(t.primary.color()).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(t.fg.color()).bg(t.panel.color())
+        };
+        p.text(cx + cw.saturating_sub(bw), y, bw, "  Browse  ", browse_style);
+        p.click(Rect::new(cx + cw.saturating_sub(bw), y, bw, 1), "browse");
         if matches!(self.focus, SF::Folder | SF::Browse) {
             fy = y;
         }
         y += 1;
-        if let Some(tree) = &self.tree {
-            tree.draw(p, Rect::new(x, y, w, 12), self.focus == SF::Tree);
-            if self.focus == SF::Tree {
-                fy = y + 6;
-            }
-            y += 12;
-        }
         if !self.error.is_empty() {
-            p.text(x, y, w, &self.error, fg(t.error));
+            p.text(cx, y, cw, &self.error, fg(t.error));
+            y += 1;
+        } else if let Some(bytes) = crate::config::free_space(&crate::config::expand_user(self.folder.value.trim())) {
+            p.text(cx, y, cw, &format!("{} free on this disk", human_size(bytes as f64)), dim);
             y += 1;
         }
         y += 1;
-        p.text(x, y, w, "Name downloads", fg(t.muted));
-        y += 1;
-        field(p, x, y, w, &self.template, self.focus == SF::Template, "template");
+
+        settings_label(p, x, y, label_w, "Filename");
+        field(p, cx, y, cw, &self.template, self.focus == SF::Template, "template");
         if self.focus == SF::Template {
             fy = y;
         }
         y += 1;
         let problem = template_error(&self.template.value);
         if !problem.is_empty() {
-            p.text(x, y, w, &problem, fg(t.error));
-            y += 2;
-        } else {
-            p.line(x, y, w, Line::from(vec![Span::styled("→ ", fg(t.muted.over(t.bg, 0.6))), Span::styled(template_preview(&self.template.value, "mp4"), fg(t.text))]), Align::Left);
+            p.text(cx, y, cw, &problem, fg(t.error));
             y += 1;
-            y += p.para(x, y, w, vec![Span::styled(self.fields_text(), fg(t.muted.over(t.bg, 0.6)))], 3);
+        } else {
+            p.line(cx, y, cw, Line::from(vec![Span::styled("→ ", dim), Span::styled(template_preview(&self.template.value, "mp4"), fg(t.text))]), Align::Left);
+            y += 1;
+            y += p.para(cx, y, cw, vec![Span::styled(self.fields_text(), dim)], 3);
         }
         y += 1;
-        p.text(x, y, 20, "Downloads run", fg(t.muted));
-        select(p, x + w - 24, y, 24, PARALLEL[self.parallel].0, self.focus == SF::Parallel, "parallel");
-        y += 1;
-        toggle(p, x, y, w, "Offer links I copy when I come back to Carrot", self.clipboard, self.focus == SF::Clipboard, "clipboard");
-        y += 1;
-        toggle(p, x, y, w, "Notify me when downloads finish in the background", self.notify, self.focus == SF::Notify, "notify");
-        y += 1;
-        toggle(p, x, y, w, "Keep captions so I can search what was said (press /)", self.keep, self.focus == SF::Transcripts, "keep");
-        if matches!(self.focus, SF::Parallel | SF::Clipboard | SF::Notify | SF::Transcripts) {
+        settings_divider(p, x, y, w);
+        y += 2;
+
+        // Group 2: Behavior (two symmetrical 50/50 selector pairs + options)
+        let half = cw.saturating_sub(2) / 2;
+        let rx2 = cx + half + 2;
+        let rw2 = cw.saturating_sub(half + 2);
+
+        let parallel_y = y;
+        settings_label(p, x, y, label_w, "Downloads run");
+        select(p, cx, y, half, PARALLEL[self.parallel].0, self.focus == SF::Parallel, self.open == Some(Dropdown::Parallel), "parallel");
+        select(p, rx2, y, rw2, FRAGMENTS[self.fragments].0, self.focus == SF::Fragments, self.open == Some(Dropdown::Fragments), "fragments");
+        if matches!(self.focus, SF::Parallel | SF::Fragments) {
             fy = y;
         }
         y += 2;
-        p.text(x, y, w, "Browser cookies (for age-restricted or members-only videos)", fg(t.muted));
-        y += 1;
-        select(p, x, y, w, self.cookie_label(), self.focus == SF::Cookies, "cookies");
-        y += 1;
-        p.text(x, y, w, "Carrot Leaf reads that browser's YouTube login. On a Mac you may see a Keychain prompt.", fg(t.muted.over(t.bg, 0.6)));
+
+        let quick_y = y;
+        settings_label(p, x, y, label_w, "Quick / limit");
+        select(p, cx, y, half, QUICK_PRESETS[self.quick].0, self.focus == SF::Quick, self.open == Some(Dropdown::Quick), "quick");
+        select(p, rx2, y, rw2, RATE_LIMITS[self.rate].0, self.focus == SF::Rate, self.open == Some(Dropdown::Rate), "rate");
+        if matches!(self.focus, SF::Quick | SF::Rate) {
+            fy = y;
+        }
         y += 2;
+
+        settings_label(p, x, y, label_w, "Options");
+        toggle(p, cx, y, cw, "Offer links I copy when I come back to Carrot", self.clipboard, self.focus == SF::Clipboard, "clipboard");
+        if self.focus == SF::Clipboard {
+            fy = y;
+        }
+        y += 1;
+        toggle(p, cx, y, cw, "Notify me when downloads finish in the background", self.notify, self.focus == SF::Notify, "notify");
+        if self.focus == SF::Notify {
+            fy = y;
+        }
+        y += 1;
+        toggle(p, cx, y, cw, "Keep captions so I can search what was said (press /)", self.keep, self.focus == SF::Transcripts, "keep");
+        if self.focus == SF::Transcripts {
+            fy = y;
+        }
+        y += 1;
+        let hw_label = match deps::cached_hw_h264_label() {
+            Some(name) => format!("Hardware-accelerated conversion ({name})"),
+            None => "Hardware-accelerated conversion (auto-detect GPU)".into(),
+        };
+        toggle(p, cx, y, cw, &hw_label, self.hw_accel, self.focus == SF::HwAccel, "hw_accel");
+        if self.focus == SF::HwAccel {
+            fy = y;
+        }
+        y += 1;
+        toggle(p, cx, y, cw, "Skip videos already downloaded (archive)", self.skip_downloaded, self.focus == SF::Archive, "archive");
+        if self.focus == SF::Archive {
+            fy = y;
+        }
+        y += 2;
+        settings_divider(p, x, y, w);
+        y += 2;
+
+        // Group 3: Browser cookies
+        let cookies_y = y;
+        settings_label(p, x, y, label_w, "Browser cookies");
+        select(p, cx, y, cw, self.cookie_label(), self.focus == SF::Cookies, self.open == Some(Dropdown::Cookies), "cookies");
+        if self.focus == SF::Cookies {
+            fy = y;
+        }
+        y += 1;
+        y += p.para(cx, y, cw, vec![Span::styled(COOKIE_NOTE, dim)], 3);
+        y += 1;
+
+        // Footer buttons
         let focused = match self.focus {
             SF::Save => Some(0),
             SF::Cancel => Some(1),
             _ => None,
         };
-        if focused.is_some() || self.focus == SF::Cookies {
-            fy = y + 2;
+        if focused.is_some() {
+            fy = y;
         }
-        action_buttons(p, x, y, w, &[("Save", "save", true), ("Cancel", "cancel", false)], focused);
+        settings_buttons(p, x, y, w, focused);
+
+        // Floating dropdown popover painted last so it overlays cleanly without resizing.
+        if let Some(dd) = self.open {
+            let items = self.dropdown_items(dd);
+            let (mx, trigger_y, mw) = match dd {
+                Dropdown::Parallel => (cx, parallel_y, half),
+                Dropdown::Fragments => (rx2, parallel_y, rw2),
+                Dropdown::Quick => (cx, quick_y, half),
+                Dropdown::Rate => (rx2, quick_y, rw2),
+                Dropdown::Cookies => (cx, cookies_y, cw),
+            };
+            draw_dropdown_menu(p, r, mx, trigger_y, mw, &items, self.dropdown_selected(dd), self.menu_index);
+            fy = trigger_y;
+        }
         fy
     }
     fn key(&mut self, k: &KeyEvent, _cx: &mut Cx) -> Out {
         let order = self.order();
         let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        if let Some(dd) = self.open {
+            let n = self.dropdown_items(dd).len();
+            match k.code {
+                KeyCode::Esc => {
+                    self.open = None;
+                    return Out::None;
+                }
+                KeyCode::Tab => {
+                    self.open = None;
+                    self.focus = order[(i + 1) % order.len()];
+                    return Out::None;
+                }
+                KeyCode::BackTab => {
+                    self.open = None;
+                    self.focus = order[(i + order.len() - 1) % order.len()];
+                    return Out::None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.menu_index = self.menu_index.saturating_sub(1);
+                    return Out::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.menu_index = (self.menu_index + 1).min(n.saturating_sub(1));
+                    return Out::None;
+                }
+                KeyCode::Home => {
+                    self.menu_index = 0;
+                    return Out::None;
+                }
+                KeyCode::End => {
+                    self.menu_index = n.saturating_sub(1);
+                    return Out::None;
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.commit_dropdown(dd, self.menu_index);
+                    return Out::None;
+                }
+                _ => return Out::None,
+            }
+        }
         match k.code {
             KeyCode::Esc => return Out::Close(None),
             KeyCode::Tab => {
@@ -286,6 +615,23 @@ impl Dialog for SettingsDialog {
             }
             _ => {}
         }
+        let dd_for = |f: SF| match f {
+            SF::Parallel => Some(Dropdown::Parallel),
+            SF::Fragments => Some(Dropdown::Fragments),
+            SF::Quick => Some(Dropdown::Quick),
+            SF::Rate => Some(Dropdown::Rate),
+            SF::Cookies => Some(Dropdown::Cookies),
+            _ => None,
+        };
+        if let Some(dd) = dd_for(self.focus) {
+            match k.code {
+                KeyCode::Left => return self.activate(self.focus, true),
+                KeyCode::Right => return self.activate(self.focus, false),
+                KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Char(' ') => self.open_dropdown(dd),
+                _ => {}
+            }
+            return Out::None;
+        }
         match self.focus {
             SF::Folder => {
                 if self.folder.key(k) == Edit::Submitted {
@@ -297,26 +643,13 @@ impl Dialog for SettingsDialog {
                     return self.save();
                 }
             }
-            SF::Tree => {
-                if let Some(tree) = &mut self.tree {
-                    if let Some(path) = tree.key(k) {
-                        self.folder.set(&path.to_string_lossy());
-                    } else if k.code == KeyCode::Enter {
-                        self.folder.set(&tree.dir.to_string_lossy());
-                    }
-                }
-            }
-            f @ (SF::Parallel | SF::Cookies) => match k.code {
-                KeyCode::Left | KeyCode::Up => return self.activate(f, true),
-                KeyCode::Right | KeyCode::Down | KeyCode::Enter | KeyCode::Char(' ') => return self.activate(f, false),
-                _ => {}
-            },
             f if press(k) => return self.activate(f, false),
             _ => {}
         }
         Out::None
     }
     fn paste(&mut self, text: &str, _cx: &mut Cx) -> Out {
+        self.open = None;
         match self.focus {
             SF::Folder => self.folder.insert(text.trim()),
             SF::Template => self.template.insert(text.trim()),
@@ -325,32 +658,59 @@ impl Dialog for SettingsDialog {
         Out::None
     }
     fn click(&mut self, id: &str, _cx: &mut Cx) -> Out {
+        if id == "dd:frame" {
+            return Out::None;
+        }
+        if let Some(i) = id.strip_prefix("dd:").and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(dd) = self.open {
+                self.commit_dropdown(dd, i);
+            }
+            return Out::None;
+        }
+        if id == "bg" {
+            self.open = None;
+            return Out::None;
+        }
+        let dd_hit = match id {
+            "parallel" => Some((SF::Parallel, Dropdown::Parallel)),
+            "fragments" => Some((SF::Fragments, Dropdown::Fragments)),
+            "quick" => Some((SF::Quick, Dropdown::Quick)),
+            "rate" => Some((SF::Rate, Dropdown::Rate)),
+            "cookies" => Some((SF::Cookies, Dropdown::Cookies)),
+            _ => None,
+        };
+        if let Some((sf, dd)) = dd_hit {
+            self.focus = sf;
+            self.toggle_dropdown(dd);
+            return Out::None;
+        }
+        self.open = None;
         let f = match id {
             "folder" => SF::Folder,
             "template" => SF::Template,
             "browse" => SF::Browse,
-            "parallel" => SF::Parallel,
             "clipboard" => SF::Clipboard,
             "notify" => SF::Notify,
             "keep" => SF::Transcripts,
-            "cookies" => SF::Cookies,
+            "hw_accel" => SF::HwAccel,
+            "archive" => SF::Archive,
             "save" => SF::Save,
             "cancel" => SF::Cancel,
-            other => {
-                if let (Some(tree), Some(i)) = (&mut self.tree, other.strip_prefix("tree:")) {
-                    self.focus = SF::Tree;
-                    if let Ok(i) = i.parse() {
-                        tree.list.index = i;
-                    }
-                }
-                return Out::None;
-            }
+            _ => return Out::None,
         };
         self.focus = f;
         if matches!(f, SF::Folder | SF::Template) {
             return Out::None;
         }
         self.activate(f, false)
+    }
+    fn child(&mut self, res: Res, _cx: &mut Cx) -> Out {
+        if let Res::File(path) = res {
+            self.folder.set(&path.to_string_lossy());
+            self.error.clear();
+            self.focus = SF::Folder;
+        }
+        Out::None
     }
     fn any(&mut self) -> &mut dyn Any {
         self
@@ -408,7 +768,7 @@ impl DirTree {
         self.dir = dir;
         self.list = ListState::default();
     }
-    /// A key. Returns a file picked (or a folder opened, for folder trees).
+    /// A key. Returns a file picked (folders are navigated into rather than returned immediately).
     pub fn key(&mut self, k: &KeyEvent) -> Option<PathBuf> {
         if self.list.key(k, self.entries.len(), None) {
             return None;
@@ -416,10 +776,7 @@ impl DirTree {
         if matches!(k.code, KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ')) {
             let (_, path, is_dir) = self.entries.get(self.list.index)?.clone();
             if is_dir {
-                self.open(path.clone());
-                if self.folders_only {
-                    return Some(path);
-                }
+                self.open(path);
                 return None;
             }
             return Some(path);
@@ -449,34 +806,104 @@ impl DirTree {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PickerFocus {
+    Tree,
+    Choose,
+    Cancel,
+}
+
 pub struct FilePicker {
     tree: DirTree,
+    focus: PickerFocus,
 }
 
 impl FilePicker {
     pub fn new(start: PathBuf, folders_only: bool) -> Self {
-        FilePicker { tree: DirTree::new(start, folders_only) }
+        FilePicker { tree: DirTree::new(start, folders_only), focus: PickerFocus::Tree }
     }
 }
 
 impl Dialog for FilePicker {
     fn width(&self) -> u16 {
-        80
+        74
     }
     fn height(&self) -> Option<u16> {
-        Some(32)
+        Some(28)
     }
     fn content_height(&self, _w: u16) -> u16 {
-        28
+        24
     }
     fn draw(&self, p: &mut Painter, r: Rect) -> u16 {
-        title(p, r.x, r.y, r.width, "Pick a file", "enter opens a folder or picks a file · esc closes");
-        self.tree.draw(p, Rect::new(r.x, r.y + 2, r.width, r.height.saturating_sub(2)), true);
+        let t = p.t;
+        if self.tree.folders_only {
+            title(p, r.x, r.y, r.width, "Choose a folder", "enter opens · left goes up · esc closes");
+            let tree_h = r.height.saturating_sub(4);
+            self.tree.draw(p, Rect::new(r.x, r.y + 2, r.width, tree_h), self.focus == PickerFocus::Tree);
+            let by = r.y + r.height.saturating_sub(1);
+            let gap = 2u16;
+            let bw = 19u16.min(r.width.saturating_sub(gap) / 2);
+            let total = bw * 2 + gap;
+            let bx = r.x + r.width.saturating_sub(total) / 2;
+            for (i, (label, id, primary, is_focus)) in [
+                ("Use this folder", "choose", true, self.focus == PickerFocus::Choose),
+                ("Cancel", "cancel", false, self.focus == PickerFocus::Cancel),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let rx = bx + i as u16 * (bw + gap);
+                let (fill, text) = match (primary, is_focus, id == "cancel") {
+                    (true, true, _) => (t.primary_l2, t.bg),
+                    (true, false, _) => (t.primary, t.bg),
+                    (false, true, true) => (t.error.over(t.bg, 0.7), t.bg),
+                    (false, true, false) => (t.panel_l2, t.fg),
+                    (false, false, _) => (t.panel, t.fg),
+                };
+                let br = Rect::new(rx, by, bw, 1);
+                p.fill(br, fill);
+                p.line(rx, by, bw, Line::from(Span::styled(label, bold(text).bg(fill.color()))), Align::Center);
+                p.click(br, id);
+            }
+        } else {
+            title(p, r.x, r.y, r.width, "Pick a file", "enter opens a folder or picks a file · esc closes");
+            self.tree.draw(p, Rect::new(r.x, r.y + 2, r.width, r.height.saturating_sub(2)), true);
+        }
         r.y
     }
     fn key(&mut self, k: &KeyEvent, _cx: &mut Cx) -> Out {
         if k.code == KeyCode::Esc {
             return Out::Close(None);
+        }
+        if self.tree.folders_only {
+            match k.code {
+                KeyCode::Tab => {
+                    self.focus = match self.focus {
+                        PickerFocus::Tree => PickerFocus::Choose,
+                        PickerFocus::Choose => PickerFocus::Cancel,
+                        PickerFocus::Cancel => PickerFocus::Tree,
+                    };
+                    return Out::None;
+                }
+                KeyCode::BackTab => {
+                    self.focus = match self.focus {
+                        PickerFocus::Tree => PickerFocus::Cancel,
+                        PickerFocus::Choose => PickerFocus::Tree,
+                        PickerFocus::Cancel => PickerFocus::Choose,
+                    };
+                    return Out::None;
+                }
+                _ => {}
+            }
+            match self.focus {
+                PickerFocus::Choose if press(k) => return Out::Close(Some(Res::File(self.tree.dir.clone()))),
+                PickerFocus::Cancel if press(k) => return Out::Close(None),
+                PickerFocus::Tree => {
+                    let _ = self.tree.key(k);
+                }
+                _ => {}
+            }
+            return Out::None;
         }
         match self.tree.key(k) {
             Some(path) => Out::Close(Some(Res::File(path))),
@@ -484,7 +911,14 @@ impl Dialog for FilePicker {
         }
     }
     fn click(&mut self, id: &str, _cx: &mut Cx) -> Out {
+        if id == "choose" {
+            return Out::Close(Some(Res::File(self.tree.dir.clone())));
+        }
+        if id == "cancel" {
+            return Out::Close(None);
+        }
         if let Some(i) = id.strip_prefix("tree:").and_then(|i| i.parse().ok()) {
+            self.focus = PickerFocus::Tree;
             if self.tree.list.index == i {
                 return self.key(&KeyEvent::from(KeyCode::Enter), _cx);
             }
@@ -1729,8 +2163,227 @@ fn preview(p: &mut Painter, r: Rect) {
     p.text(x, y, w, &style, fg(t.muted.over(t.bg, 0.6)));
 }
 
+// ---------- YouTube search ----------
+
+static YT_SEARCH_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub struct YouTubeSearch {
+    token: u64,
+    query: String,
+    hits: Option<Result<Vec<crate::engine::probe::SearchHit>, String>>,
+    list: ListState,
+}
+
+impl YouTubeSearch {
+    pub fn new(query: String, cookies_browser: String, tx: &Sender<Msg>) -> Self {
+        let token = YT_SEARCH_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let q = query.clone();
+        super::work(
+            tx,
+            move || crate::engine::probe::search_youtube(&q, &cookies_browser, 10),
+            move |result| Msg::SearchHits { token, result },
+        );
+        YouTubeSearch { token, query, hits: None, list: ListState::default() }
+    }
+    fn pick(&self) -> Out {
+        if let Some(Ok(hits)) = &self.hits {
+            if let Some(h) = hits.get(self.list.index) {
+                return Out::Close(Some(Res::OpenUrl(h.url.clone())));
+            }
+        }
+        Out::None
+    }
+}
+
+impl Dialog for YouTubeSearch {
+    fn width(&self) -> u16 {
+        84
+    }
+    fn height(&self) -> Option<u16> {
+        Some(22)
+    }
+    fn content_height(&self, _w: u16) -> u16 {
+        18
+    }
+    fn animating(&self) -> bool {
+        self.hits.is_none()
+    }
+    fn draw(&self, p: &mut Painter, r: Rect) -> u16 {
+        let t = p.t;
+        let (x, w) = (r.x, r.width);
+        title(p, x, r.y, w, "YouTube search", &format!("“{}”", self.query));
+        let body = Rect::new(x, r.y + 2, w, r.height.saturating_sub(4));
+        match &self.hits {
+            None => {
+                loading_dots(p, x, body.y + 1);
+                p.text(x + 8, body.y + 1, w.saturating_sub(8), "Searching YouTube…", fg(t.muted));
+            }
+            Some(Err(e)) => {
+                p.para(x, body.y + 1, w, vec![Span::styled(format!("✗ {e}"), bold(t.error))], 4);
+            }
+            Some(Ok(hits)) => {
+                let dur_w = 8usize;
+                let chan_w = 20usize.min(w as usize / 4);
+                let title_w = (w as usize).saturating_sub(dur_w + chan_w + 8);
+                let rows: Vec<Line<'static>> = hits
+                    .iter()
+                    .map(|h| {
+                        let title = super::draw::pad(&super::draw::cut(&h.title, title_w), title_w);
+                        let chan = super::draw::pad(&super::draw::cut(&h.channel, chan_w), chan_w);
+                        let dur = format!("{:>dur_w$}", h.duration_text());
+                        Line::from(vec![
+                            Span::styled(title, fg(t.text)),
+                            Span::raw("  "),
+                            Span::styled(chan, fg(t.muted)),
+                            Span::raw("  "),
+                            Span::styled(dur, fg(t.muted.over(t.bg, 0.7))),
+                        ])
+                    })
+                    .collect();
+                framed_list(p, body, &self.list, rows, true, "yt");
+            }
+        }
+        help_line(p, x, r.bottom().saturating_sub(1), w, &[("enter", "load video"), ("esc", "close")]);
+        r.y
+    }
+    fn key(&mut self, k: &KeyEvent, _cx: &mut Cx) -> Out {
+        if k.code == KeyCode::Esc {
+            return Out::Close(None);
+        }
+        let len = self.hits.as_ref().and_then(|r| r.as_ref().ok()).map(|v| v.len()).unwrap_or(0);
+        if self.list.key(k, len, None) {
+            return Out::None;
+        }
+        if k.code == KeyCode::Enter {
+            return self.pick();
+        }
+        Out::None
+    }
+    fn click(&mut self, id: &str, _cx: &mut Cx) -> Out {
+        if let Some(i) = id.strip_prefix("yt:").and_then(|s| s.parse().ok()) {
+            if self.list.index == i {
+                return self.pick();
+            }
+            self.list.index = i;
+        }
+        Out::None
+    }
+    fn msg(&mut self, m: &Msg, _cx: &mut Cx) -> bool {
+        if let Msg::SearchHits { token, result } = m {
+            if *token == self.token {
+                self.hits = Some(result.clone());
+                self.list = ListState::default();
+                return true;
+            }
+        }
+        false
+    }
+    fn any(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 #[allow(dead_code)]
 fn _unused(p: &mut Painter, r: Rect) {
     panel(p, r, "", false);
     let _ = inner(r);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::buffer::Buffer;
+
+    #[test]
+    fn settings_dialog_renders_clean_two_column_grid() {
+        let mut s = Settings::default();
+        s.download_dir = "/home/me/Downloads".into();
+        let d = SettingsDialog::new(&s);
+        let area = Rect::new(0, 0, 90, 42);
+        let mut buf = Buffer::empty(area);
+        let mut clicks = vec![];
+        super::super::draw_dialog(&mut buf, theme::by_name("carrot"), &mut clicks, 0, area, &d);
+
+        let lines: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("Settings"));
+        assert!(rendered.contains("esc to close"));
+        assert!(rendered.contains("Save to"));
+        assert!(rendered.contains("Filename"));
+        assert!(rendered.contains("Downloads run"));
+        assert!(rendered.contains("Quick / limit"));
+        assert!(rendered.contains("Options"));
+        assert!(rendered.contains("Browser cookies"));
+        assert!(rendered.contains("Keychain prompt."));
+        assert!(rendered.contains("Save"));
+        assert!(rendered.contains("Cancel"));
+        // Verify exact content height: Save/Cancel row should sit cleanly on the last content row.
+        let save_row = lines.iter().position(|l| l.contains("Save") && l.contains("Cancel")).unwrap();
+        let bottom_border = lines.iter().rposition(|l| l.contains('╰') || l.contains('└')).unwrap();
+        assert_eq!(bottom_border - save_row, 2, "expected 1 blank padding row below Save/Cancel:\n{rendered}");
+    }
+
+    #[test]
+    fn settings_browse_pushes_modal_without_resizing() {
+        let mut d = SettingsDialog::new(&Settings::default());
+        let h_before = d.content_height(76);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut toasts = super::super::widgets::Toasts::default();
+        let mut cx = Cx { tx: &tx, toasts: &mut toasts };
+
+        let out = d.click("browse", &mut cx);
+        assert!(matches!(out, Out::Push(_)), "Browse should push a child modal");
+        assert_eq!(d.content_height(76), h_before, "Settings dialog height must not change");
+
+        let _ = d.child(Res::File(PathBuf::from("/tmp/videos")), &mut cx);
+        assert_eq!(d.folder.value, "/tmp/videos");
+    }
+
+    #[test]
+    fn settings_dropdowns_open_overlay_and_select_items() {
+        let mut d = SettingsDialog::new(&Settings::default());
+        let h_before = d.content_height(76);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut toasts = super::super::widgets::Toasts::default();
+        let mut cx = Cx { tx: &tx, toasts: &mut toasts };
+
+        // Click parallel dropdown to open popover menu.
+        assert!(matches!(d.click("parallel", &mut cx), Out::None));
+        assert_eq!(d.open, Some(Dropdown::Parallel));
+        assert_eq!(d.content_height(76), h_before);
+
+        // Render with popover open and verify options + upward arrow appear.
+        let area = Rect::new(0, 0, 90, 36);
+        let mut buf = Buffer::empty(area);
+        let mut clicks = vec![];
+        super::super::draw_dialog(&mut buf, theme::by_name("carrot"), &mut clicks, 0, area, &d);
+        let rendered: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("▲"));
+        assert!(rendered.contains("3 at once"));
+        assert!(clicks.iter().any(|(_, id)| id == "dd:2"));
+
+        // Click option 2 ("3 at once") commits and closes popover.
+        let _ = d.click("dd:2", &mut cx);
+        assert_eq!(d.open, None);
+        assert_eq!(d.parallel, 2);
+
+        // Open cookies dropdown via click, Esc closes menu only (not Settings).
+        let _ = d.click("cookies", &mut cx);
+        assert_eq!(d.open, Some(Dropdown::Cookies));
+        assert!(matches!(d.key(&KeyEvent::from(KeyCode::Esc), &mut cx), Out::None));
+        assert_eq!(d.open, None);
+
+        // Open cookies via Enter, move down to Chrome, commit with Enter.
+        let _ = d.key(&KeyEvent::from(KeyCode::Enter), &mut cx);
+        assert_eq!(d.open, Some(Dropdown::Cookies));
+        let _ = d.key(&KeyEvent::from(KeyCode::Down), &mut cx);
+        let _ = d.key(&KeyEvent::from(KeyCode::Enter), &mut cx);
+        assert_eq!(d.open, None);
+        assert_eq!(d.cookie_label(), "Chrome");
+    }
 }

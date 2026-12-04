@@ -22,6 +22,7 @@ pub struct VideoInfo {
     pub extractor: String,
     pub max_height: Option<u32>,
     pub raw: Value,
+    pub probed_at: std::time::Instant,
 }
 
 impl VideoInfo {
@@ -293,7 +294,180 @@ pub fn video_info(info: Value, url: &str) -> VideoInfo {
         extractor: str_of(&info, "extractor_key").unwrap_or_default(),
         max_height: max_video_height(&formats),
         raw: info,
+        probed_at: std::time::Instant::now(),
     }
+}
+
+/// One YouTube search hit returned by `search_youtube`.
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub url: String,
+    pub title: String,
+    pub channel: String,
+    pub duration: Option<i64>,
+}
+
+impl SearchHit {
+    pub fn duration_text(&self) -> String {
+        duration_text(self.duration.map(|d| d as f64))
+    }
+}
+
+/// Search YouTube via `yt-dlp -J --flat-playlist ytsearchN:query`.
+pub fn search_youtube(query: &str, cookies_browser: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
+    let target = format!("ytsearch{}:{}", limit.clamp(1, 20), query.trim());
+    let info = run_json(&target, cookies_browser, limit, true)?;
+    let mut hits = vec![];
+    for e in entries(&info) {
+        let Some(mut link) = str_of(e, "url").or_else(|| str_of(e, "webpage_url")) else { continue };
+        if !link.contains("://") {
+            link = format!("https://www.youtube.com/watch?v={link}");
+        }
+        let title = str_of(e, "title").unwrap_or_else(|| "Untitled".into());
+        let channel = str_of(e, "channel").or_else(|| str_of(e, "uploader")).unwrap_or_else(|| "—".into());
+        let duration = num_of(e, "duration").filter(|d| *d > 0.0).map(|d| d as i64);
+        hits.push(SearchHit { url: link, title, channel, duration });
+    }
+    if hits.is_empty() {
+        return Err("No videos matched that search.".into());
+    }
+    Ok(hits)
+}
+
+fn short_vcodec(vc: &str) -> &'static str {
+    let v = vc.to_lowercase();
+    if v.starts_with("avc") || v.contains("h264") {
+        "H.264"
+    } else if v.starts_with("vp9") || v.starts_with("vp09") {
+        "VP9"
+    } else if v.starts_with("av01") || v.starts_with("av1") {
+        "AV1"
+    } else if v.starts_with("hev") || v.starts_with("hvc") || v.contains("265") {
+        "HEVC"
+    } else {
+        ""
+    }
+}
+
+fn stream_bytes(f: &Value, duration: Option<f64>) -> Option<f64> {
+    num_of(f, "filesize")
+        .or_else(|| num_of(f, "filesize_approx"))
+        .filter(|b| *b > 0.0)
+        .or_else(|| {
+            let d = duration.filter(|d| *d > 0.0)?;
+            let br = num_of(f, "tbr").or_else(|| num_of(f, "vbr")).or_else(|| num_of(f, "abr")).filter(|b| *b > 0.0)?;
+            Some(br * 1000.0 / 8.0 * d)
+        })
+}
+
+fn fmt_est_bytes(bytes: f64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u >= 2 { format!("~{v:.0} {}", UNITS[u]) } else { format!("~{v:.0} {}", UNITS[u]) }
+}
+
+/// Compact badge like `"60fps · H.264 · ~142 MB"` for a Convert dialog quality row, from already-probed JSON.
+pub fn format_badge(info: &VideoInfo, kind: &str, fmt: &str, quality: &str) -> String {
+    let Some(formats) = info.raw.get("formats").and_then(Value::as_array) else { return String::new() };
+    if formats.is_empty() || fmt == "gif" {
+        return String::new();
+    }
+    let dur = info.duration;
+    let best_audio = formats
+        .iter()
+        .filter(|f| {
+            let ac = f.get("acodec").and_then(Value::as_str).unwrap_or("none");
+            let vc = f.get("vcodec").and_then(Value::as_str).unwrap_or("none");
+            ac != "none" && vc == "none"
+        })
+        .max_by(|a, b| {
+            let a_pref = matches!(fmt, "mp4" | "mov") && a.get("acodec").and_then(Value::as_str).unwrap_or("").starts_with("mp4a");
+            let b_pref = matches!(fmt, "mp4" | "mov") && b.get("acodec").and_then(Value::as_str).unwrap_or("").starts_with("mp4a");
+            a_pref.cmp(&b_pref).then_with(|| {
+                num_of(a, "abr").unwrap_or(0.0).total_cmp(&num_of(b, "abr").unwrap_or(0.0))
+            })
+        });
+
+    if kind == "audio" {
+        let est = if let Ok(kbps) = quality.parse::<f64>() {
+            dur.filter(|d| *d > 0.0).map(|d| kbps * 1000.0 / 8.0 * d)
+        } else {
+            best_audio.and_then(|a| stream_bytes(a, dur))
+        };
+        return est.map(fmt_est_bytes).unwrap_or_default();
+    }
+
+    let cap: Option<u32> = quality.parse().ok();
+    let prefer_h264 = matches!(fmt, "mp4" | "mov");
+    let prefer_vp9 = fmt == "webm";
+    let video_side = |f: &Value| -> Option<u32> {
+        let vc = f.get("vcodec").and_then(Value::as_str).unwrap_or("none");
+        if vc == "none" {
+            return None;
+        }
+        let (w, h) = (num_of(f, "width"), num_of(f, "height"));
+        match (w, h) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w.min(h) as u32),
+            (_, Some(h)) if h > 0.0 => Some(h as u32),
+            _ => None,
+        }
+    };
+    let best_video = formats
+        .iter()
+        .filter(|f| {
+            let Some(side) = video_side(f) else { return false };
+            cap.is_none_or(|c| side <= c)
+        })
+        .max_by(|a, b| {
+            let sa = video_side(a).unwrap_or(0);
+            let sb = video_side(b).unwrap_or(0);
+            let codec_score = |f: &Value| -> u8 {
+                let vc = f.get("vcodec").and_then(Value::as_str).unwrap_or("");
+                if prefer_h264 && (vc.starts_with("avc") || vc.contains("264")) {
+                    2
+                } else if prefer_vp9 && vc.starts_with("vp9") {
+                    2
+                } else {
+                    1
+                }
+            };
+            let h264_first = prefer_h264 && quality == "best";
+            if h264_first {
+                codec_score(a)
+                    .cmp(&codec_score(b))
+                    .then_with(|| sa.cmp(&sb))
+                    .then_with(|| num_of(a, "tbr").unwrap_or(0.0).total_cmp(&num_of(b, "tbr").unwrap_or(0.0)))
+            } else {
+                sa.cmp(&sb)
+                    .then_with(|| codec_score(a).cmp(&codec_score(b)))
+                    .then_with(|| num_of(a, "tbr").unwrap_or(0.0).total_cmp(&num_of(b, "tbr").unwrap_or(0.0)))
+            }
+        });
+    let Some(v) = best_video else { return String::new() };
+    let mut bits: Vec<String> = vec![];
+    if let Some(fps) = num_of(v, "fps").filter(|f| *f >= 48.0) {
+        bits.push(format!("{}fps", fps.round() as u32));
+    }
+    if v.get("dynamic_range").and_then(Value::as_str).is_some_and(|d| d != "SDR" && !d.is_empty()) {
+        bits.push("HDR".into());
+    }
+    let vc = v.get("vcodec").and_then(Value::as_str).unwrap_or("");
+    let short = short_vcodec(vc);
+    if !short.is_empty() {
+        bits.push(short.into());
+    }
+    let v_bytes = stream_bytes(v, dur);
+    let has_audio = v.get("acodec").and_then(Value::as_str).is_some_and(|a| a != "none");
+    let a_bytes = if has_audio { Some(0.0) } else { best_audio.and_then(|a| stream_bytes(a, dur)) };
+    if let Some(vb) = v_bytes {
+        bits.push(fmt_est_bytes(vb + a_bytes.unwrap_or(0.0)));
+    }
+    bits.join(" · ")
 }
 
 /// Download a picture, or None if it can't be fetched.
@@ -321,5 +495,24 @@ mod list_link_tests {
         assert_eq!(k("https://www.youtube.com/playlist?list=PL123"), None);
         assert_eq!(k("https://www.youtube.com/watch?v=abc"), None);
         assert_eq!(k("https://vimeo.com/123?list=x&v=y"), None);
+    }
+
+    #[test]
+    fn format_badge_estimates_size_fps_and_codec() {
+        let raw = serde_json::json!({
+            "title": "Demo",
+            "duration": 600.0,
+            "formats": [
+                { "vcodec": "avc1.640028", "acodec": "none", "width": 1920, "height": 1080, "fps": 60.0, "filesize": 120_000_000.0, "tbr": 1600.0 },
+                { "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128.0, "filesize": 9_600_000.0 }
+            ]
+        });
+        let info = super::video_info(raw, "https://youtu.be/demo");
+        let badge = super::format_badge(&info, "video", "mp4", "1080");
+        assert!(badge.contains("60fps"), "got: {badge}");
+        assert!(badge.contains("H.264"), "got: {badge}");
+        assert!(badge.contains("MB"), "got: {badge}");
+        let audio_badge = super::format_badge(&info, "audio", "mp3", "192");
+        assert!(audio_badge.contains("MB"), "got: {audio_badge}");
     }
 }

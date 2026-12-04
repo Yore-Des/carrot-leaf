@@ -420,6 +420,59 @@ pub fn following_update(item: &Followed) {
     }
 }
 
+pub fn following_update_many(updated: &[Followed]) {
+    let mut items = following_load();
+    for u in updated {
+        if let Some(slot) = items.iter_mut().find(|f| f.url == u.url) {
+            *slot = u.clone();
+        }
+    }
+    following_save(&items);
+}
+
+// ---------- persistent download queue ----------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedJob {
+    pub url: String,
+    pub title: String,
+    pub kind: String,
+    pub fmt: String,
+    pub quality: String,
+    #[serde(default)]
+    pub extras: Extras,
+    pub template: String,
+    #[serde(default)]
+    pub fields: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub keep_transcript: bool,
+}
+
+impl SavedJob {
+    pub fn choice(&self) -> Choice {
+        Choice::new(&self.kind, &self.fmt, &self.quality).with_extras(self.extras.clone())
+    }
+}
+
+pub fn queue_path() -> PathBuf {
+    config::config_dir().join("queue.json")
+}
+
+pub fn queue_load() -> Vec<SavedJob> {
+    let Ok(text) = std::fs::read_to_string(queue_path()) else { return vec![] };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn queue_save(items: &[SavedJob]) {
+    if items.is_empty() {
+        let _ = std::fs::remove_file(queue_path());
+        return;
+    }
+    if let Ok(text) = serde_json::to_string_pretty(items) {
+        let _ = write_atomic(&queue_path(), &text);
+    }
+}
+
 pub fn total_new(items: &[Followed]) -> usize {
     items.iter().map(|f| f.new.len()).sum()
 }
