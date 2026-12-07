@@ -237,20 +237,7 @@ impl App {
     }
 
     pub fn start(&mut self, initial: String) {
-        let paths = if initial.is_empty() { vec![] } else { local::parse_paths(&initial) };
-        if paths.len() == 1 && urls_from_txt_file(&paths[0]).is_some() {
-            if let Some(urls) = urls_from_txt_file(&paths[0]) {
-                self.enqueue_batch_urls(urls);
-            }
-        } else if !paths.is_empty() {
-            self.add_files(paths); // `carrot clip.mov` opens the Convert files tab
-        } else if !initial.is_empty() {
-            self.url.set(&initial);
-            self.load(&initial);
-        } else {
-            self.check_clipboard();
-        }
-        // Restore any unfinished download jobs from the previous session.
+        // Restore before importing startup links, since adding a job saves the queue.
         let restored = library::queue_load();
         if !restored.is_empty() {
             let n = restored.len();
@@ -263,6 +250,19 @@ impl App {
             }
             self.pump();
             self.toasts.info(&format!("Resumed {n} unfinished download{} from last session.", if n != 1 { "s" } else { "" }));
+        }
+        let paths = if initial.is_empty() { vec![] } else { local::parse_paths(&initial) };
+        if paths.len() == 1 && urls_from_txt_file(&paths[0]).is_some() {
+            if let Some(urls) = urls_from_txt_file(&paths[0]) {
+                self.enqueue_batch_urls(urls);
+            }
+        } else if !paths.is_empty() {
+            self.add_files(paths); // `carrot clip.mov` opens the Convert files tab
+        } else if !initial.is_empty() {
+            self.url.set(&initial);
+            self.load(&initial);
+        } else {
+            self.check_clipboard();
         }
         self.check_for_update();
         self.prefetch_ffmpeg();
@@ -2431,6 +2431,46 @@ mod tests {
         app.on_key(key(KeyCode::Esc));
         assert!(app.typing());
         assert_eq!(app.focus, Focus::FileInput);
+    }
+
+    #[test]
+    fn startup_links_preserve_pending_queue() {
+        // Use a child to isolate the config directory without mutating the test process environment.
+        const CHILD: &str = "CARROT_STARTUP_QUEUE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ui::screen::tests::startup_links_preserve_pending_queue"])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .env("CARROT_CONFIG_DIR", dir.path())
+                .env("CARROT_NO_UPDATE_CHECK", "1")
+                .env("CARROT_NO_FFMPEG_FETCH", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(Settings::default(), tx, (100, 32));
+        app.paused = true; // Check queue state without starting any downloads.
+        let old = "https://example.invalid/old";
+        let new = "https://example.invalid/new";
+        app.add_job(Job::new(old, "Saved clip", Choice::new("audio", "mp3", "128")));
+        let saved = library::queue_load();
+        assert_eq!(saved.len(), 1);
+        app.jobs.clear();
+        std::fs::write("links.txt", format!("{new}\n")).unwrap();
+
+        app.start("links.txt".into());
+
+        let urls: Vec<_> = app.jobs.iter().map(|job| job.url.as_str()).collect();
+        assert_eq!(urls, [old, new]);
+        let pending = library::queue_load();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0], saved[0]);
+        assert_eq!(pending[1].url, new);
     }
 
     #[test]
