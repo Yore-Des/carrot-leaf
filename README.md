@@ -65,6 +65,49 @@ Press <kbd>Esc</kbd> to return to the URL bar. You can also click the shortcuts 
 
 ## Tour
 
+[YouTube search](#search-youtube) · [Video trimmer](#trim-a-video) · [Audio extraction](#extract-audio) · [Presets](#save-a-preset) · [Caption search](#find-a-line-in-a-video) · [Playlists](#pick-three-videos-from-a-playlist)
+
+### Search YouTube
+
+Type a few words in the URL bar and press <kbd>Enter</kbd>. Compare titles, channels
+and runtimes, then use <kbd>↑</kbd> <kbd>↓</kbd> and <kbd>Enter</kbd> to load a video.
+You can choose what to save before the download starts.
+
+![Sample YouTube results for “pacific coast hikes” with Crossing the headland selected](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/youtube.png)
+
+### Trim a video
+
+Open one local video or a YouTube link with preview frames. Press <kbd>c</kbd> and
+choose **Pick on the timeline**. Here the selection runs from 1:16 to 2:01, giving
+you a 45-second clip.
+
+![Carrot’s video trimmer showing a sunset preview and a 45-second selection on the timeline](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/trim.png)
+
+| Move | Jump 10 seconds | Mark start | Mark end | Use clip |
+| --- | --- | --- | --- | --- |
+| <kbd>←</kbd> <kbd>→</kbd> | <kbd>Shift</kbd> + <kbd>←</kbd> or <kbd>→</kbd> | <kbd>[</kbd> | <kbd>]</kbd> | <kbd>Enter</kbd> |
+
+Already know the timestamps? Type them directly into **Start** and **End**.
+
+### Extract audio
+
+Press <kbd>c</kbd> and choose **Audio** to save just the sound from a video.
+Pick a format and bitrate, then choose **Convert**. Leave the clip fields blank
+for the whole recording or set a range to keep just one part.
+
+![Audio extraction from Headland.mkv with MP3 and 192 kbps selected](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/audio.png)
+
+### Save a preset
+
+In **Convert**, choose **+ save these settings as a preset** and give it a name.
+This example saves a 192 kbps MP3 preset called **Podcast**. With **Default for
+YouTube links** checked, pressing <kbd>d</kbd> on a YouTube video saves audio.
+
+![Saving Podcast as the default MP3 preset for YouTube links](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/presets.png)
+
+To use a preset without changing your defaults, press <kbd>1</kbd> through
+<kbd>9</kbd> in **Convert** to apply the matching numbered preset.
+
 ### Find a line in a video
 
 Remember someone saying “low tide” but forget which video it was? Press <kbd>/</kbd>
