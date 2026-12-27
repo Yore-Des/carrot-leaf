@@ -15,7 +15,7 @@
 [![macOS, Linux and Windows](https://img.shields.io/badge/macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-333333?style=flat-square)](#install)
 [![MIT license](https://img.shields.io/badge/license-MIT-89ba65?style=flat-square)](https://github.com/Yore-Des/carrot-leaf/blob/main/LICENSE)
 
-[Install](#install) · [Quick start](#quick-start) · [Tour](#tour) · [Command line](#command-line) · [User guide](https://github.com/Yore-Des/carrot-leaf/blob/main/docs/guide.md) · [License](#license)
+[Install](#install) · [Quick start](#quick-start) · [Tour](#tour) · [Themes](#themes) · [Local files](#local-files) · [Privacy](#privacy) · [Command line](#command-line) · [User guide](https://github.com/Yore-Des/carrot-leaf/blob/main/docs/guide.md) · [License](#license)
 
 ![Carrot previewing a six-video playlist while another video downloads at 5.1 MB/s](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/queue.png)
 
@@ -65,6 +65,17 @@ Press <kbd>Esc</kbd> to return to the URL bar. You can also click the shortcuts 
 
 ## Tour
 
+### Find a line in a video
+
+Remember someone saying “low tide” but forget which video it was? Press <kbd>/</kbd>
+and type the words. Carrot searches saved captions on your computer and shows the
+lines around each match.
+
+![Dracula theme showing three matches for low tide and the surrounding captions at 1:42](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/search.png)
+
+Press <kbd>Enter</kbd> to focus the results. Pick a match, then press <kbd>Enter</kbd>
+to play from that moment in a supported player, or <kbd>c</kbd> to save a 30-second clip.
+
 ### Pick three videos from a playlist
 
 Press <kbd>e</kbd> to open the list, <kbd>n</kbd> to clear it and <kbd>Space</kbd> to select
@@ -73,18 +84,44 @@ press <kbd>d</kbd> to download your selection.
 
 ![The playlist picker with three of six videos selected for a total of 19 minutes](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/playlist.png)
 
-### Convert several photos at once
+## Themes
 
-Press <kbd>Ctrl</kbd> + <kbd>T</kbd>, drop your files into the terminal and press <kbd>c</kbd>.
-Here, Carrot will save three photos as full-size JPEGs and remove their metadata.
-The copies go next to the originals.
+Press <kbd>t</kbd> and use <kbd>↑</kbd> <kbd>↓</kbd> to try all eight themes live.
+Press <kbd>Enter</kbd> to keep one or <kbd>Esc</kbd> to return to your previous theme.
 
-![The Convert dialog showing JPG, original size and metadata removal for three files](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/convert.png)
+![Carrot light preview with the orange ASCII logo, progress bar and all eight theme names](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/themes.png)
 
-### Find a moment you remember
+The tour shows **Dracula** in caption search, **Nord** in the file list,
+**Gruvbox** in video conversion and **Tokyo Night** in Settings.
 
-Press <kbd>/</kbd> to search saved captions. Type a phrase in quotes, then press
-<kbd>Enter</kbd> to play from the match or <kbd>c</kbd> to save a 30-second clip around it.
+## Local files
+
+Carrot converts video, audio and images on your computer without uploading them.
+Press <kbd>Ctrl</kbd> + <kbd>T</kbd>, drop files into the terminal or press <kbd>f</kbd>
+to browse, then press <kbd>c</kbd>. Carrot saves each copy beside its original.
+
+![Nord theme showing three HEIC photos ready for batch conversion in the Convert files tab](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/files.png)
+
+| Remove photo metadata | Change video format without quality loss |
+| --- | --- |
+| Choose **JPG** and set **Metadata** to **Remove** to strip EXIF data such as GPS coordinates from the copies. Use **Max size** to set a target in KB. | Choose **MP4** and **Same as original**. If the audio and video are compatible, Carrot shows **Fast copy** and copies the streams without re-encoding. |
+| ![Three photos set to convert to JPEG at original size with metadata removed](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/convert.png) | ![Gruvbox theme showing a fast copy from MKV to MP4 with no quality loss](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/video.png) |
+
+## Privacy
+
+Press <kbd>s</kbd> to choose what Carrot reads and saves. This example shows clipboard
+suggestions and caption saving switched off. Both are on by default.
+
+![Tokyo Night settings with clipboard suggestions and caption saving unchecked and browser cookies off](https://raw.githubusercontent.com/Yore-Des/carrot-leaf/main/docs/screenshots/privacy.png)
+
+- **Clipboard** — Turn off link suggestions to stop Carrot checking for copied links when you switch back.
+- **Captions** — Turn off caption saving for future downloads. Existing captions stay in the local [transcripts folder](https://github.com/Yore-Des/carrot-leaf/blob/main/docs/guide.md#settings-and-files).
+- **Browser cookies** — Off by default. Choose a browser only if you want Carrot to use its signed-in session for restricted videos.
+
+Local conversions and saved-caption searches run on your machine. Carrot uses the
+network for online searches, downloads, update checks and fetching FFmpeg if needed.
+
+## Shortcuts
 
 | Shortcut | What it opens |
 | --- | --- |
