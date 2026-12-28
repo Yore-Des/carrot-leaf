@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
@@ -263,6 +264,11 @@ impl ListState {
 
     /// Rows in `r`, scrolled so the highlighted one shows. Clicks report `{id}:{row}`.
     pub fn draw(&self, p: &mut Painter, r: Rect, rows: Vec<Line<'static>>, focused: bool, id: &str) {
+        self.draw_with(p, r, rows.len(), focused, id, |i| rows[i].clone());
+    }
+
+    /// `draw` for long lists: `row` is asked only for the rows that show.
+    pub fn draw_with(&self, p: &mut Painter, r: Rect, n: usize, focused: bool, id: &str, row: impl Fn(usize) -> Line<'static>) {
         if r.height == 0 || r.width == 0 {
             return;
         }
@@ -275,10 +281,10 @@ impl ListState {
         if self.index >= off + h {
             off = self.index + 1 - h;
         }
-        off = off.min(rows.len().saturating_sub(h));
+        off = off.min(n.saturating_sub(h));
         *self.offset.borrow_mut() = off;
-        let n = rows.len();
-        for (i, row) in rows.into_iter().enumerate().skip(off).take(h) {
+        for i in off..n.min(off + h) {
+            let row = row(i);
             let y = r.y + (i - off) as u16;
             // Every row sits one column in, so both highlight styles line up the same.
             if i == self.index {
@@ -383,7 +389,7 @@ fn encode_png_b64(img: &RgbImage) -> Option<String> {
 pub struct NativeImage {
     pub id: u64,
     pub rect: Rect,
-    pub png_b64: String,
+    pub png_b64: Arc<str>,
 }
 
 #[derive(Default)]
@@ -453,7 +459,7 @@ pub struct Picture {
     pub image: Option<RgbImage>,
     id: u64,
     cache: RefCell<Option<((u16, u16), RgbImage)>>,
-    png_cache: RefCell<Option<((u16, u16), String)>>,
+    png_cache: RefCell<Option<((u16, u16), Arc<str>)>>,
 }
 
 impl Picture {
@@ -474,7 +480,7 @@ impl Picture {
         if cache.as_ref().map(|c| c.0) != Some(key) {
             let scaled = fit(img, (r.width as u32 * 12).min(640), (r.height as u32 * 24).min(360));
             let b64 = encode_png_b64(&scaled)?;
-            *cache = Some((key, b64));
+            *cache = Some((key, b64.into()));
         }
         Some(NativeImage { id: self.id, rect: r, png_b64: cache.as_ref()?.1.clone() })
     }
@@ -504,12 +510,13 @@ impl Picture {
             *cache = Some(((w, h), fit(img, w as u32, h as u32 * 2)));
         }
         let small = &cache.as_ref().unwrap().1;
-        for row in 0..h {
-            for x in 0..w {
+        let shown = r.intersection(p.buf.area);
+        for row in 0..shown.height {
+            for x in 0..shown.width {
                 let top = small.get_pixel(x as u32, row as u32 * 2);
                 let bottom = small.get_pixel(x as u32, row as u32 * 2 + 1);
                 let style = Style::new().fg(Rgb(top[0], top[1], top[2]).color()).bg(Rgb(bottom[0], bottom[1], bottom[2]).color());
-                p.text(r.x + x, r.y + row, 1, "▀", style);
+                p.buf[(r.x + x, r.y + row)].set_symbol("▀").set_style(style);
             }
         }
     }
@@ -529,25 +536,19 @@ pub fn fit(img: &RgbImage, w: u32, h: u32) -> RgbImage {
 /// The theme's bar cells; `None` is "busy", a span that slides along with `tick`.
 pub fn block_bar(p: &mut Painter, x: u16, y: u16, w: u16, fraction: Option<f64>, fill: Rgb, track: Rgb) {
     let w = w as usize;
-    let mut cells = vec![false; w];
-    match fraction {
+    // The filled cells are one run, `from..to`.
+    let (from, to) = match fraction {
         None => {
             let span = (w / 5).max(4);
-            let start = (p.tick as usize % (w + span)) as isize - span as isize;
-            for i in start.max(0) as usize..((start + span as isize).max(0) as usize).min(w) {
-                cells[i] = true;
-            }
+            let end = p.tick as usize % (w + span);
+            (end.saturating_sub(span), end.min(w))
         }
-        Some(f) => {
-            for c in cells.iter_mut().take((w as f64 * f.clamp(0.0, 1.0)).round() as usize) {
-                *c = true;
-            }
-        }
-    }
+        Some(f) => (0, (w as f64 * f.clamp(0.0, 1.0)).round() as usize),
+    };
     let (full, empty) = p.t.look.bar;
     // A track drawn with its own glyph reads better a little brighter than a solid one.
     let track = if empty == full { track } else { p.t.muted.over(p.t.bg, 0.5) };
-    let spans: Vec<Span<'static>> = cells.iter().map(|&on| if on { Span::styled(full, fg(fill)) } else { Span::styled(empty, fg(track)) }).collect();
+    let spans = vec![Span::styled(empty.repeat(from), fg(track)), Span::styled(full.repeat(to - from), fg(fill)), Span::styled(empty.repeat(w - to), fg(track))];
     p.line(x, y, w as u16, Line::from(spans), Align::Left);
 }
 

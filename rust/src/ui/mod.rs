@@ -57,6 +57,8 @@ pub enum Msg {
     AppUpdateFound(String),
     UpdateDone(bool, String),
     Ffmpeg(bool),
+    /// The hardware encoder check is done; Settings names what it found.
+    HwChecked,
     Sync(bool),
     Followed(Result<Followed, String>),
     Transcripts(Vec<Transcript>),
@@ -133,9 +135,9 @@ pub trait Dialog {
     fn click(&mut self, _id: &str, _cx: &mut Cx) -> Out {
         Out::None
     }
-    /// A worker's result meant for this dialog. True if it took it.
-    fn msg(&mut self, _m: &Msg, _cx: &mut Cx) -> bool {
-        false
+    /// A worker's result. Takes the ones meant for this dialog and hands back the rest.
+    fn msg(&mut self, m: Msg, _cx: &mut Cx) -> Option<Msg> {
+        Some(m)
     }
     /// A child dialog closed with `res`.
     fn child(&mut self, _res: Res, _cx: &mut Cx) -> Out {

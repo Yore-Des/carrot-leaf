@@ -21,7 +21,7 @@ use ratatui::text::{Line, Span};
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const CLIP: &str = "clip";
 pub const SUBTITLES: &str = "subtitles";
@@ -141,7 +141,12 @@ pub fn for_video(info: &VideoInfo, where_: &str) -> ConvertOptions {
     let max = info.max_height;
     o.qualities = Box::new(move |kind, fmt| if kind == "video" { video_qualities(fmt, max) } else { audio_qualities(fmt) });
     let info_badge = info.clone();
-    o.quality_badge = Box::new(move |kind, fmt, q| crate::engine::probe::format_badge(&info_badge, kind, fmt, q));
+    // Each badge reads through every format the site has, so work it out once.
+    let seen: RefCell<HashMap<(String, String, String), String>> = RefCell::default();
+    o.quality_badge = Box::new(move |kind, fmt, q| {
+        let badge = || crate::engine::probe::format_badge(&info_badge, kind, fmt, q);
+        seen.borrow_mut().entry((kind.into(), fmt.into(), q.into())).or_insert_with(badge).clone()
+    });
     o.extras = HashSet::from([SUBTITLES, NORMALIZE]);
     if info.duration.is_some() {
         o.extras.insert(CLIP);
@@ -1135,27 +1140,63 @@ pub struct ClipPicker {
     token: u64,
     frame: Picture,
     tx: std::sync::mpsc::Sender<Msg>,
+    wanted: Arc<Mutex<Wanted>>,
     focus: usize, // 0 timeline, 1 use, 2 cancel
 }
 
+/// The next frame to fetch. Holding an arrow key asks for far more frames than can be made,
+/// each an ffmpeg run or a download, so only the latest one waits.
+#[derive(Default)]
+struct Wanted {
+    next: Option<(u64, f64)>,
+    workers: usize,
+}
+
+/// Two, so one slow sheet doesn't hold up a frame that's already here.
+const FRAME_WORKERS: usize = 2;
+
 impl ClipPicker {
     pub fn new(source: Frames, title: &str, start: Option<f64>, end: Option<f64>, tx: &std::sync::mpsc::Sender<Msg>) -> Self {
-        let mut c = ClipPicker { source, title: title.into(), start, end, at: start.unwrap_or(0.0), token: 0, frame: Picture::default(), tx: tx.clone(), focus: 0 };
+        let mut c = ClipPicker { source, title: title.into(), start, end, at: start.unwrap_or(0.0), token: 0, frame: Picture::default(), tx: tx.clone(), wanted: Default::default(), focus: 0 };
         c.load();
         c
     }
     fn load(&mut self) {
         self.token += 1;
-        let (token, at, source, tx) = (self.token, self.at, Arc::clone(&self.source), self.tx.clone());
+        {
+            let mut w = self.wanted.lock().unwrap();
+            w.next = Some((self.token, self.at));
+            if w.workers == FRAME_WORKERS {
+                return;
+            }
+            w.workers += 1;
+        }
+        let (wanted, source, tx) = (Arc::clone(&self.wanted), Arc::clone(&self.source), self.tx.clone());
         super::spawn(move || {
-            if let Some(image) = source.frame(at) {
-                let _ = tx.send(Msg::Frame { token, image });
+            loop {
+                let (token, at) = {
+                    let mut w = wanted.lock().unwrap();
+                    let Some(next) = w.next.take() else {
+                        w.workers -= 1;
+                        return;
+                    };
+                    next
+                };
+                if let Some(image) = source.frame(at) {
+                    let _ = tx.send(Msg::Frame { token, image });
+                }
             }
         });
     }
     fn step(&mut self, delta: f64) {
         self.at = (self.at + delta).clamp(0.0, self.source.duration());
         self.load();
+    }
+}
+
+impl Drop for ClipPicker {
+    fn drop(&mut self) {
+        self.wanted.lock().unwrap().next = None;
     }
 }
 
@@ -1277,14 +1318,12 @@ impl Dialog for ClipPicker {
             _ => Out::None,
         }
     }
-    fn msg(&mut self, m: &Msg, _cx: &mut Cx) -> bool {
-        if let Msg::Frame { token, image } = m {
-            if *token == self.token {
-                self.frame.set(Some(image.clone()));
-            }
-            return true;
+    fn msg(&mut self, m: Msg, _cx: &mut Cx) -> Option<Msg> {
+        let Msg::Frame { token, image } = m else { return Some(m) };
+        if token == self.token {
+            self.frame.set(Some(image));
         }
-        false
+        None
     }
     fn any(&mut self) -> &mut dyn Any {
         self
@@ -1294,4 +1333,44 @@ impl Dialog for ClipPicker {
 #[allow(dead_code)]
 fn _unused() {
     let _ = on;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    /// Frames as slow as ffmpeg's, counting how many were made.
+    struct Slow(AtomicUsize);
+
+    impl frames::FrameSource for Slow {
+        fn duration(&self) -> f64 {
+            600.0
+        }
+        fn step(&self) -> f64 {
+            1.0
+        }
+        fn frame(&self, _: f64) -> Option<image::RgbImage> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(20));
+            Some(image::RgbImage::new(2, 2))
+        }
+    }
+
+    #[test]
+    fn holding_an_arrow_key_makes_only_the_frames_that_can_show() {
+        let source = Arc::new(Slow(AtomicUsize::new(0)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut picker = ClipPicker::new(source.clone(), "", None, None, &tx);
+        for _ in 0..50 {
+            picker.step(1.0);
+        }
+        // The frame for where the playhead stopped always comes.
+        let last = picker.token;
+        while !matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Msg::Frame { token, .. } if token == last) {}
+        let made = source.0.load(Ordering::Relaxed);
+        println!("50 steps made {made} frames");
+        assert!(made < 10, "{made}");
+    }
 }

@@ -4,13 +4,15 @@
 //!
 //! Everything is drawn on one 50×6 grid, so the layout never moves. A change of scene is a
 //! morph: each cell flips from the old picture to the new one at its own moment, passing
-//! through ░▒▓ on the way, in a loose left-to-right sweep. It only needs ticks while a morph,
-//! the leaf or a face is on screen; at rest the app still sleeps until the next idle replay.
+//! through ░▒▓ on the way, in a loose left-to-right sweep. Between morphs it says when it next
+//! has something new to show, so the app sleeps until then. While the terminal is unfocused it
+//! still changes scene to match what the app is doing, but otherwise holds still.
 
 use super::draw::{bold, fg};
 use super::theme::{LogoStyle, Rgb, Theme};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 pub const W: usize = 50;
@@ -22,6 +24,10 @@ const IDLE_REPLAY: Duration = Duration::from_secs(20);
 const LEAF_HOLD: Duration = Duration::from_millis(2400);
 const FACE_EVERY: Duration = Duration::from_millis(1700);
 const BLANK_HOLD: Duration = Duration::from_millis(350);
+/// Between frames of a morph, short enough that each step of the dissolve shows.
+const MORPH_FRAME: Duration = Duration::from_millis(40);
+/// Between sways of the leaf.
+const SWAY_MS: u64 = 240;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Scene {
@@ -38,6 +44,10 @@ pub struct Mascot {
     len: Duration,
     face_at: Instant,
     leaf_until: Option<Instant>,
+    /// What was last drawn: whether a morph had finished, and the leaf's sway.
+    drawn: Cell<(bool, u64)>,
+    /// `update` has run since the last morph ended, so the scene matches what the app is doing.
+    settled: bool,
     off: bool,
 }
 
@@ -46,7 +56,8 @@ impl Mascot {
         let now = Instant::now();
         let off = std::env::var_os("CARROT_NO_ANIMATION").is_some();
         let from = if off { Scene::Text } else { Scene::Blank };
-        Mascot { from, to: Scene::Text, start: now, len: Duration::from_millis(1700), face_at: now, leaf_until: None, off }
+        let len = Duration::from_millis(if off { 0 } else { 1700 });
+        Mascot { from, to: Scene::Text, start: now, len, face_at: now, leaf_until: None, drawn: Cell::new((off, 0)), settled: off, off }
     }
 
     /// A link was pasted or files were dropped.
@@ -60,6 +71,8 @@ impl Mascot {
         self.to = to;
         self.start = now;
         self.len = Duration::from_millis(ms);
+        self.drawn.set((false, 0));
+        self.settled = false;
     }
 
     fn morphing(&self, now: Instant) -> bool {
@@ -72,6 +85,7 @@ impl Mascot {
         if self.off || self.morphing(now) {
             return;
         }
+        self.settled = true;
         let reading = reading || self.leaf_until.is_some_and(|t| now < t);
         let target = if working {
             Scene::Face(0)
@@ -83,7 +97,7 @@ impl Mascot {
         let since = now - self.start;
         match (self.to, target) {
             (Scene::Face(i), Scene::Face(_)) => {
-                if now - self.face_at >= FACE_EVERY {
+                if focused && now - self.face_at >= FACE_EVERY {
                     self.face_at = now;
                     self.go(Scene::Face((i + 1) % FACES.len()), 700, now);
                 }
@@ -106,31 +120,42 @@ impl Mascot {
         }
     }
 
-    /// True while the logo needs frames.
-    pub fn animating(&self) -> bool {
-        // A little past the end, so the finished picture gets drawn.
-        Instant::now() < self.start + self.len + Duration::from_millis(200) || matches!(self.to, Scene::Leaf | Scene::Face(_) | Scene::Blank)
+    /// Whether drawing now would show something other than what's on screen.
+    pub fn stale(&self, focused: bool) -> bool {
+        let (done, sway) = self.drawn.get();
+        !done || (focused && self.to == Scene::Leaf && sway != sway_step(Instant::now()))
     }
 
-    /// When the next idle replay is due, for the main loop's sleep.
-    pub fn next_wake(&self) -> Option<Duration> {
-        if self.off || self.to != Scene::Text {
+    /// How long until there's something new to draw or decide, or None if nothing is due.
+    pub fn next(&self, focused: bool) -> Option<Duration> {
+        if self.off {
             return None;
         }
-        Some((self.start + IDLE_REPLAY).saturating_duration_since(Instant::now()))
-    }
-
-    /// Frames come faster while cells are flipping, so each step of the dissolve shows.
-    pub fn frame(&self) -> Duration {
-        if self.morphing(Instant::now()) { Duration::from_millis(40) } else { Duration::from_millis(80) }
+        if !self.drawn.get().0 || !self.settled {
+            return Some(MORPH_FRAME);
+        }
+        let now = Instant::now();
+        let until = |at: Instant| at.saturating_duration_since(now);
+        match self.to {
+            Scene::Blank => Some(until(self.start + BLANK_HOLD)),
+            Scene::Text => focused.then(|| until(self.start + IDLE_REPLAY)),
+            Scene::Face(_) => focused.then(|| until(self.face_at + FACE_EVERY)),
+            Scene::Leaf => {
+                let sway = focused.then(|| Duration::from_millis(SWAY_MS - clock_ms(now) % SWAY_MS));
+                // Once the hold is over the leaf goes as soon as the reading is done.
+                let hold = self.leaf_until.filter(|t| *t > now).map(until);
+                sway.into_iter().chain(hold).min()
+            }
+        }
     }
 
     pub fn render(&self, t: &Theme) -> Vec<Line<'static>> {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.start);
         let b = grid(self.to, t, now);
-        let p = (elapsed.as_secs_f64() / self.len.as_secs_f64()).min(1.0);
-        let cells: Vec<Vec<Cell>> = if p >= 1.0 {
+        let p = if elapsed >= self.len { 1.0 } else { elapsed.as_secs_f64() / self.len.as_secs_f64() };
+        self.drawn.set((p >= 1.0, sway_step(now)));
+        let cells: Vec<Vec<Glyph>> = if p >= 1.0 {
             b
         } else {
             let a = grid(self.from, t, now);
@@ -140,7 +165,7 @@ impl Mascot {
     }
 }
 
-type Cell = (char, Style);
+type Glyph = (char, Style);
 
 // ---------- the morph ----------
 
@@ -151,7 +176,7 @@ const EDGE: f64 = 0.38;
 const OUT: [char; 4] = ['▓', '▒', '░', '·'];
 const IN: [char; 4] = ['·', '░', '▒', '▓'];
 
-fn blend(a: &[Vec<Cell>], b: &[Vec<Cell>], p: f64, t: &Theme) -> Vec<Vec<Cell>> {
+fn blend(a: &[Vec<Glyph>], b: &[Vec<Glyph>], p: f64, t: &Theme) -> Vec<Vec<Glyph>> {
     let q = p * (1.0 + EDGE);
     // Cells mid-change glow: the old one fades in the light shade, the new one builds in the accent.
     let fading = fg(t.primary_l2);
@@ -201,7 +226,7 @@ fn noise(r: usize, c: usize) -> f64 {
     (x % 10_000) as f64 / 10_000.0
 }
 
-fn to_line(row: Vec<Cell>) -> Line<'static> {
+fn to_line(row: Vec<Glyph>) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = vec![];
     let mut run = String::new();
     let mut style = None;
@@ -244,7 +269,7 @@ fn shadow_of(t: &Theme, c: Rgb) -> Rgb {
 }
 
 /// Lay `rows` centred on the grid: `█` cells take `face(row)`, everything else `shadow(row)`.
-fn paint(rows: &[String], face: impl Fn(usize) -> Rgb, shadow: impl Fn(usize) -> Rgb) -> Vec<Vec<Cell>> {
+fn paint(rows: &[String], face: impl Fn(usize) -> Rgb, shadow: impl Fn(usize) -> Rgb) -> Vec<Vec<Glyph>> {
     let wide = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
     let left = W.saturating_sub(wide) / 2;
     let top = H.saturating_sub(rows.len()) / 2;
@@ -262,7 +287,7 @@ fn paint(rows: &[String], face: impl Fn(usize) -> Rgb, shadow: impl Fn(usize) ->
     g
 }
 
-fn grid(scene: Scene, t: &Theme, now: Instant) -> Vec<Vec<Cell>> {
+fn grid(scene: Scene, t: &Theme, now: Instant) -> Vec<Vec<Glyph>> {
     let shades = logo_shades(t);
     let shade = |r: usize| shades[r.min(shades.len() - 1)];
     let shadow = logo_shadow(t);
@@ -271,9 +296,8 @@ fn grid(scene: Scene, t: &Theme, now: Instant) -> Vec<Vec<Cell>> {
         Scene::Text => paint(&super::logo::BIG.map(String::from), shade, |_| shadow),
         Scene::Face(i) => paint(&face(FACES[i % FACES.len()]), shade, |_| shadow),
         Scene::Leaf => {
-            // The tips of the leaves sway: 0, +1, 0, -1 columns, a step every 240 ms.
-            let step = (clock_ms(now) / 240) % 4;
-            let sway = [0isize, 1, 0, -1][step as usize];
+            // The tips of the leaves sway: 0, +1, 0, -1 columns.
+            let sway = [0isize, 1, 0, -1][sway_step(now) as usize];
             let rows: Vec<String> = LEAF
                 .iter()
                 .enumerate()
@@ -290,6 +314,11 @@ fn grid(scene: Scene, t: &Theme, now: Instant) -> Vec<Vec<Cell>> {
             paint(&rows, leaf, |r| shadow_of(t, leaf(r)))
         }
     }
+}
+
+/// Which of its four positions the leaf is in.
+fn sway_step(now: Instant) -> u64 {
+    clock_ms(now) / SWAY_MS % 4
 }
 
 /// Milliseconds since the first frame, for the leaf's sway.
@@ -334,6 +363,37 @@ fn face(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asks_for_frames_only_when_something_changes() {
+        let t = super::super::theme::by_name("carrot");
+        let mut m = Mascot { off: false, len: Duration::ZERO, ..Mascot::new() };
+        assert!(m.stale(true));
+        m.render(t);
+        m.update(false, false, true);
+        // At rest: nothing to draw, and the next replay is all there is to wait for.
+        assert!(!m.stale(true));
+        assert!(m.next(true).unwrap() > Duration::from_secs(19));
+        assert_eq!(m.next(false), None);
+        // Long past the replay, an unfocused app still has no reason to wake.
+        m.start = m.start.checked_sub(Duration::from_secs(60)).unwrap();
+        m.update(false, false, false);
+        assert_eq!((m.to, m.next(false)), (Scene::Text, None));
+        // Work starts: it morphs into a face even unfocused, then holds that face.
+        m.update(true, false, false);
+        assert_eq!(m.next(false), Some(MORPH_FRAME));
+        m.len = Duration::ZERO;
+        m.render(t);
+        m.update(true, false, false);
+        assert_eq!((m.stale(false), m.next(false)), (false, None));
+        assert!(m.next(true).unwrap() <= FACE_EVERY);
+        // Work that ends during the last frame of a morph isn't missed.
+        m.go(Scene::Face(1), 0, Instant::now());
+        m.render(t);
+        assert_eq!(m.next(false), Some(MORPH_FRAME));
+        m.update(false, false, false);
+        assert_eq!(m.to, Scene::Text);
+    }
 
     #[test]
     fn art_is_rectangular() {

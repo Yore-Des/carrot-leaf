@@ -4,6 +4,7 @@
 //! colour system, so the port renders the same colours the Python app does.
 
 use ratatui::style::Color;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,7 +67,23 @@ fn xterm(i: u8) -> Rgb {
     }
 }
 
+/// The closest xterm colour. Looked up for nearly everything drawn without truecolor, and
+/// it takes 240 comparisons, so answers are kept in a small table indexed by a hash.
 fn nearest_256(c: Rgb) -> u8 {
+    static SEEN: [AtomicU32; 1024] = [const { AtomicU32::new(0) }; 1024];
+    let rgb = u32::from_be_bytes([0, c.0, c.1, c.2]);
+    let slot = &SEEN[(rgb.wrapping_mul(0x9E37_79B1) >> 22) as usize];
+    // One word holds the colour and its answer, which is never 0: 0 is an empty slot.
+    let seen = slot.load(Ordering::Relaxed);
+    if seen != 0 && seen >> 8 == rgb {
+        return seen as u8;
+    }
+    let found = search_256(c);
+    slot.store(rgb << 8 | found as u32, Ordering::Relaxed);
+    found
+}
+
+fn search_256(c: Rgb) -> u8 {
     let mut best = (u32::MAX, 16u8);
     for i in 16..=255u8 {
         let x = xterm(i);

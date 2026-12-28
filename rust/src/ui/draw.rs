@@ -4,7 +4,7 @@
 use super::theme::{Rgb, Theme};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -177,11 +177,12 @@ impl Painter<'_> {
 
     pub fn clear(&mut self, r: Rect, bg: Rgb) {
         let r = r.intersection(self.buf.area);
+        let bg = bg.color();
         for y in r.top()..r.bottom() {
             for x in r.left()..r.right() {
                 let c = &mut self.buf[(x, y)];
                 c.reset();
-                c.set_bg(bg.color());
+                c.set_bg(bg);
             }
         }
     }
@@ -203,7 +204,15 @@ impl Painter<'_> {
     }
 
     pub fn text(&mut self, x: u16, y: u16, w: u16, s: &str, style: Style) -> u16 {
-        self.line(x, y, w, Line::from(Span::styled(s.to_string(), style)), Align::Left)
+        if w == 0 || y >= self.buf.area.bottom() {
+            return 0;
+        }
+        let sw = width(s);
+        if sw > w as usize {
+            return self.line(x, y, w, Line::from(Span::styled(s.to_string(), style)), Align::Left);
+        }
+        self.buf.set_stringn(x, y, s, w as usize, style);
+        sw as u16
     }
 
     /// Wrapped text from (x, y); returns the number of lines drawn.
@@ -255,17 +264,17 @@ impl Painter<'_> {
     /// Lay a translucent `bg` over everything already drawn, as ModalScreen's backdrop does.
     pub fn dim(&mut self, alpha: f64) {
         let bg = self.t.bg;
-        let area = self.buf.area;
-        for y in area.top()..area.bottom() {
-            for x in area.left()..area.right() {
-                let cell = &mut self.buf[(x, y)];
-                if let Some(c) = Rgb::from_color(cell.fg) {
-                    cell.set_fg(bg.over(c, alpha).color());
-                }
-                if let Some(c) = Rgb::from_color(cell.bg) {
-                    cell.set_bg(bg.over(c, alpha).color());
-                }
+        // Neighbours mostly share colours, so remember the last one mixed for each layer.
+        let mix = |c: Color, last: &mut (Color, Color)| {
+            if last.0 != c {
+                *last = (c, Rgb::from_color(c).map_or(c, |under| bg.over(under, alpha).color()));
             }
+            last.1
+        };
+        let (mut fg, mut under) = ((Color::Reset, Color::Reset), (Color::Reset, Color::Reset));
+        for cell in &mut self.buf.content {
+            cell.fg = mix(cell.fg, &mut fg);
+            cell.bg = mix(cell.bg, &mut under);
         }
     }
 }

@@ -31,8 +31,13 @@ use std::time::{Duration, Instant};
 
 static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(https?://)?([\w-]+\.)+[a-z]{2,}(/\S*)?\s*$").unwrap());
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+/// Between steps of the busy bars and loading dots, and the same while the terminal is
+/// unfocused: often still visible beside another window, but nobody is watching it closely.
+const SPIN_EVERY: Duration = Duration::from_millis(80);
+const SPIN_EVERY_UNFOCUSED: Duration = Duration::from_millis(500);
 const NOTIFY_AFTER: f64 = 20.0;
 const LEADER: usize = 10;
+const LOGO_MIN_HEIGHT: u16 = 30;
 
 const EMPTY_HINT: &str = "YouTube and 1,300+ other sites work, playlists and channels too. Paste multiple links at once, or type a search and press Enter.";
 const FILES_HINT: &str = "Drag files from Finder or Explorer into this window, or press f to browse. Video, audio and images all work, and you can add several at once.";
@@ -128,6 +133,8 @@ pub struct App {
     pub quit: bool,
     pub dirty: bool,
     tick: u64,
+    ticked: Instant,
+    hw_checked: bool,
     clicks: Vec<(Rect, String)>,
     /// The click target under the mouse, for hover highlights.
     hover: Option<String>,
@@ -197,6 +204,8 @@ impl App {
             quit: false,
             dirty: true,
             tick: 0,
+            ticked: Instant::now(),
+            hw_checked: false,
             clicks: vec![],
             hover: None,
             size,
@@ -330,27 +339,42 @@ impl App {
     }
 
     pub fn update_mascot(&mut self) {
-        let reading = matches!(self.card, Card::Loading(_)) || self.files.reading > 0;
-        self.mascot.update(self.working(), reading, self.app_focused != Some(false));
+        if self.logo_shown() {
+            let reading = matches!(self.card, Card::Loading(_)) || self.files.reading > 0;
+            self.mascot.update(self.working(), reading, self.focused());
+        }
     }
 
-    fn animating(&self) -> bool {
-        self.mascot.animating()
-            || matches!(self.card, Card::Loading(_))
-            || self.jobs.iter().chain(self.files.jobs.iter()).any(|j| !j.state.finished() && j.state != State::Queued && (j.fraction.is_none() || j.cancelled()))
+    /// False only once the terminal has said it lost focus; some never say.
+    fn focused(&self) -> bool {
+        self.app_focused != Some(false)
+    }
+
+    /// Small windows have no room for the animated logo, so it needs no frames there.
+    fn logo_shown(&self) -> bool {
+        self.size.1 >= LOGO_MIN_HEIGHT && self.size.0.saturating_sub(4) as usize >= mascot::W
+    }
+
+    /// A busy bar or loading dots are on this tab, or in a dialog over it.
+    fn spinning(&self) -> bool {
+        let download = self.tab == Tab::Download;
+        let jobs = if download { &self.jobs } else { &self.files.jobs };
+        (download && matches!(self.card, Card::Loading(_)))
+            || jobs.iter().any(|j| !j.state.finished() && j.state != State::Queued && (j.fraction.is_none() || j.cancelled()))
             || self.modals.iter().any(|(d, _)| d.animating())
+    }
+
+    fn spin_every(&self) -> Duration {
+        if self.focused() { SPIN_EVERY } else { SPIN_EVERY_UNFOCUSED }
     }
 
     pub fn timeout(&self) -> Duration {
         let mut t = Duration::from_secs(3600);
-        if self.animating() {
-            t = t.min(Duration::from_millis(80));
+        if self.spinning() {
+            t = t.min(self.spin_every().saturating_sub(self.ticked.elapsed()));
         }
-        if self.mascot.animating() {
-            t = t.min(self.mascot.frame());
-        }
-        if let Some(d) = self.mascot.next_wake() {
-            t = t.min(d + Duration::from_millis(5));
+        if let Some(d) = self.mascot.next(self.focused()).filter(|_| self.logo_shown()) {
+            t = t.min(d + Duration::from_millis(1));
         }
         if let Some(d) = self.toasts.next_deadline() {
             t = t.min(d.saturating_duration_since(Instant::now()) + Duration::from_millis(5));
@@ -362,10 +386,13 @@ impl App {
     }
 
     pub fn on_tick(&mut self) {
-        let was = self.mascot.animating();
         self.update_mascot();
-        if was || self.animating() {
+        if self.spinning() && self.ticked.elapsed() >= self.spin_every() {
             self.tick += 1;
+            self.ticked = Instant::now();
+            self.dirty = true;
+        }
+        if self.logo_shown() && self.mascot.stale(self.focused()) {
             self.dirty = true;
         }
         if self.toasts.expire() {
@@ -383,10 +410,9 @@ impl App {
     // ---------- messages ----------
 
     pub fn handle(&mut self, msg: Msg) {
+        // Messages that change nothing clear `dirty`; one before them may still need drawing.
+        let owed = self.dirty | self.toasts.expire();
         self.dirty = true;
-        if self.toasts.expire() {
-            self.dirty = true;
-        }
         match msg {
             Msg::Term(ev) => self.on_event(ev),
             Msg::Probed { token, result } => self.probe_done(token, result),
@@ -424,6 +450,7 @@ impl App {
                 }
             }
             Msg::Ffmpeg(busy) => self.getting_ffmpeg = busy,
+            Msg::HwChecked => {}
             Msg::Sync(busy) => self.sync_state(busy),
             Msg::Followed(result) => match result {
                 Ok(item) => {
@@ -440,13 +467,14 @@ impl App {
             },
             other => {
                 let (mut cx, modals) = self.cx();
+                let mut left = Some(other);
                 for (d, _) in modals.iter_mut().rev() {
-                    if d.msg(&other, &mut cx) {
-                        break;
-                    }
+                    let Some(m) = left.take() else { break };
+                    left = d.msg(m, &mut cx);
                 }
             }
         }
+        self.dirty |= owed;
     }
 
     fn job_mut(&mut self, id: u64) -> Option<&mut Job> {
@@ -892,9 +920,9 @@ impl App {
         let n = urls.len();
         for raw in urls {
             let url = if raw.contains("://") { raw } else { format!("https://{raw}") };
-            let job = Job::new(&url, &url, choice.clone());
-            self.add_job(job);
+            self.push_job(Job::new(&url, &url, choice.clone()));
         }
+        self.persist_queue();
         self.url.set("");
         self.pump();
         self.toasts.notify(&format!("Queued {n} links as {}.", choice.base_label()), "Batch added", Severity::Info);
@@ -1032,6 +1060,9 @@ impl App {
 
     fn show_tab(&mut self, tab: Tab) {
         self.tab = tab;
+        if tab == Tab::Files {
+            self.check_hw();
+        }
         self.action("focus_url");
     }
 
@@ -1154,7 +1185,10 @@ impl App {
                 self.url.set(&url);
                 self.url_changed();
             }
-            "settings" => self.push(Box::new(dialogs::SettingsDialog::new(&self.settings)), Purpose::Settings),
+            "settings" => {
+                self.check_hw();
+                self.push(Box::new(dialogs::SettingsDialog::new(&self.settings)), Purpose::Settings);
+            }
             "sites" => {
                 let d = dialogs::Sites::new(&self.tx);
                 self.push(Box::new(d), Purpose::None);
@@ -1294,9 +1328,11 @@ impl App {
                 let mut job = Job::new(&entry.url, &entry.title, choice.clone());
                 job.template = template.clone();
                 job.fields = HashMap::from([("playlist".into(), safe_name(&item.title)), ("index".into(), String::new())]);
-                self.add_job(job);
+                self.push_job(job);
                 count += 1;
             }
+            // Saved before the list forgets them, so a crash between the two loses nothing.
+            self.persist_queue();
             library::following_update(&item);
         }
         self.new_videos = library::total_new(&library::following_load());
@@ -1414,10 +1450,20 @@ impl App {
                 let _ = deps::fetch_bundled_ffmpeg(false);
                 let _ = tx.send(Msg::Ffmpeg(false));
             }
-            // Warm up OS-native hardware H.264 encoder detection off the UI thread.
-            let dir = deps::ffmpeg_candidates().into_iter().next().map(|t| t.path);
-            let _ = deps::working_hw_h264(dir.as_deref());
         });
+    }
+
+    /// Find out which hardware encoder works, off the UI thread, the first time something
+    /// needs it. That runs ffmpeg twice, which a launch just to download shouldn't pay for.
+    fn check_hw(&mut self) {
+        if std::mem::replace(&mut self.hw_checked, true) {
+            return;
+        }
+        let find = || {
+            let dir = deps::ffmpeg_candidates().into_iter().next().map(|t| t.path);
+            deps::working_hw_h264(dir.as_deref());
+        };
+        work(&self.tx, find, |_| Msg::HwChecked);
     }
 
     // ---------- download queue ----------
@@ -1439,24 +1485,31 @@ impl App {
             template = format!("{{playlist}}/{template}");
         }
         let width = pl.entries.len().to_string().len().max(2);
+        let folder = safe_name(&pl.title);
         for &i in &self.picked.clone() {
             let Some(entry) = pl.entries.get(i) else { continue };
             let mut job = Job::new(&entry.url, &entry.title, choice.clone());
             job.template = template.clone();
-            job.fields = HashMap::from([("playlist".into(), safe_name(&pl.title)), ("index".into(), format!("{:0width$}", i + 1))]);
-            self.add_job(job);
+            job.fields = HashMap::from([("playlist".into(), folder.clone()), ("index".into(), format!("{:0width$}", i + 1))]);
+            self.push_job(job);
         }
+        self.persist_queue();
         self.pump();
     }
 
-    fn add_job(&mut self, mut job: Job) {
+    fn add_job(&mut self, job: Job) {
+        self.push_job(job);
+        self.persist_queue();
+    }
+
+    /// Adds a job without saving the queue, which writes all of it: do that once per batch.
+    fn push_job(&mut self, mut job: Job) {
         if job.fields.is_empty() {
             job.template = self.settings.filename_template.clone();
         }
         job.keep_transcript = self.settings.keep_transcripts;
         self.jobs.push(job);
         self.queue_scroll = 0;
-        self.persist_queue();
     }
 
     fn cancel(&mut self, id: u64) {
@@ -1595,6 +1648,9 @@ impl App {
                 job.state = State::Failed;
                 job.error = Some(e);
             }
+        }
+        for j in &mut self.jobs {
+            j.drop_stale_info();
         }
         if is_file {
             self.files.active.retain(|&a| a != id);
@@ -1790,7 +1846,9 @@ impl App {
         convert::CURRENT.with(|c| *c.borrow_mut() = t);
         {
             let mut p = Painter { buf, t, clicks: &mut clicks, tick: self.tick };
-            p.clear(area, t.bg);
+            // The buffer comes blank, so it only needs the background.
+            let bg = t.bg.color();
+            p.buf.content.iter_mut().for_each(|c| c.bg = bg);
             self.draw_main(&mut p, area);
         }
         for (d, _) in &self.modals {
@@ -1845,11 +1903,11 @@ impl App {
 
     /// The key bar: (key, label, action, priority). When a narrow window can't show them
     /// all, the lowest priorities go first; quit always stays.
-    fn key_bar(&self) -> Vec<(String, String, String, u8)> {
+    fn key_bar(&self) -> Vec<Key> {
         let typing = self.typing();
         let files = self.tab == Tab::Files;
-        let mut keys: Vec<(String, String, String, u8)> = vec![];
-        let mut k = |key: &str, label: &str, action: &str, pri: u8| keys.push((key.into(), label.into(), action.into(), pri));
+        let mut keys: Vec<Key> = vec![];
+        let mut k = |key, label, action, pri| keys.push((key, label, action, pri));
         if files {
             k("c", "convert", "convert", 9);
             k("f", "browse", "browse", 8);
@@ -1897,9 +1955,8 @@ impl App {
     /// few evenly balanced rows as fit, every row sharing the same column widths. Rows get a
     /// blank line between them on a tall window. When even the most rows allowed don't fit,
     /// the least-used keys go first; quit always stays.
-    fn key_layout(&self, w: u16, h: u16) -> KeyLayout {
-        let keys = self.key_bar();
-        let item_w = |i: usize| (width(&keys[i].0) + 3 + width(&keys[i].1)) as u16;
+    fn key_layout(keys: &[Key], w: u16, h: u16) -> KeyLayout {
+        let item_w = |i: usize| (width(keys[i].0) + 3 + width(keys[i].1)) as u16;
         let step = if h >= 30 { 2 } else { 1 };
         let max_rows = if h >= 30 { 4 } else if h >= 24 { 2 } else { 1 };
         let mut shown: Vec<usize> = (0..keys.len()).collect();
@@ -1932,7 +1989,7 @@ impl App {
         let iw = w.saturating_sub(4);
         let mut y = 0u16;
         // Logo (hidden on short terminals).
-        if h >= 30 {
+        if h >= LOGO_MIN_HEIGHT {
             y += 1;
             let lines = if iw as usize >= mascot::W { self.mascot.render(t) } else { logo::render(iw as usize, &mascot::logo_shades(t), mascot::logo_shadow(t)) };
             // Lines are equal width so the block centres as one.
@@ -1972,10 +2029,11 @@ impl App {
         }
         y += 1;
         // Key bar at the bottom.
-        let layout = self.key_layout(iw, h);
+        let keys = self.key_bar();
+        let layout = Self::key_layout(&keys, iw, h);
         let n_rows = layout.height();
         p.text(0, h - 1 - n_rows, w, &t.look.rule.repeat(w as usize), fg(t.panel));
-        self.draw_keys(p, x0, h - n_rows, iw, &layout);
+        self.draw_keys(p, x0, h - n_rows, iw, &layout, &keys);
         let bottom = h - 1 - n_rows;
         // Source row.
         y += 1;
@@ -1998,7 +2056,7 @@ impl App {
     }
 
     /// One key: a small chip, then its label; solid while the mouse is over it.
-    fn draw_key(&self, p: &mut Painter, x: u16, y: u16, i: usize, keys: &[(String, String, String, u8)]) -> u16 {
+    fn draw_key(&self, p: &mut Painter, x: u16, y: u16, i: usize, keys: &[Key]) -> u16 {
         let t = self.theme;
         let (k, label, action, _) = &keys[i];
         let id = format!("key:{action}");
@@ -2018,14 +2076,13 @@ impl App {
         cw + lw
     }
 
-    fn draw_keys(&self, p: &mut Painter, x: u16, y: u16, w: u16, layout: &KeyLayout) {
-        let keys = self.key_bar();
+    fn draw_keys(&self, p: &mut Painter, x: u16, y: u16, w: u16, layout: &KeyLayout, keys: &[Key]) {
         let total = layout.cols.iter().sum::<u16>() + layout.gap * layout.cols.len().saturating_sub(1) as u16;
         let gx = x + w.saturating_sub(total) / 2;
         for (r, row) in layout.rows.iter().enumerate() {
             let mut cx = gx;
             for (c, &i) in row.iter().enumerate() {
-                self.draw_key(p, cx, y + r as u16 * layout.step, i, &keys);
+                self.draw_key(p, cx, y + r as u16 * layout.step, i, keys);
                 cx += layout.cols[c] + layout.gap;
             }
         }
@@ -2287,17 +2344,14 @@ impl App {
             y += 1;
         }
         if n > 0 {
-            let name_w = fp.files.iter().map(|f| width(&f.name())).max().unwrap_or(0).min(32);
-            let rows: Vec<Line<'static>> = fp
-                .files
-                .iter()
-                .map(|f| {
-                    let name = super::draw::pad(&super::draw::cut(&f.name(), name_w), name_w);
-                    Line::from(vec![Span::styled("▸ ", bold(t.text)), Span::styled(name, bold(t.text)), Span::raw("  "), Span::styled(describe(f), fg(t.muted.over(t.bg, 0.6)))])
-                })
-                .collect();
+            let name_w = fp.files.iter().filter_map(|f| f.path.file_name()).map(|n| width(&n.to_string_lossy())).max().unwrap_or(0).min(32);
+            let row = |i: usize| {
+                let f = &fp.files[i];
+                let name = super::draw::pad(&super::draw::cut(&f.name(), name_w), name_w);
+                Line::from(vec![Span::styled("▸ ", bold(t.text)), Span::styled(name, bold(t.text)), Span::raw("  "), Span::styled(describe(f), fg(t.muted.over(t.bg, 0.6)))])
+            };
             let list_h = (n as u16).min(12).min(max_card.saturating_sub(3).max(1));
-            fp.list.draw(p, Rect::new(x, y, w, list_h), rows, self.focus == Focus::FileList, "files");
+            fp.list.draw_with(p, Rect::new(x, y, w, list_h), n, self.focus == Focus::FileList, "files", row);
             y += list_h + 1;
             let mut bx = x;
             let convert = if n > 1 { "[c] convert all" } else { "[c] convert" };
@@ -2310,6 +2364,9 @@ impl App {
         self.draw_queue(p, x, y, w, bottom, &fp.jobs, "conversions", "converting", "Nothing yet. Conversions show up here.", fp.scroll, false, fp.active.len());
     }
 }
+
+/// (key, label, action, priority)
+type Key = (&'static str, &'static str, &'static str, u8);
 
 const KEY_GAP: u16 = 5;
 const KEY_GAP_TIGHT: u16 = 3;

@@ -54,9 +54,14 @@ fn field(p: &mut Painter, x: u16, y: u16, w: u16, input: &TextInput, focused: bo
 
 /// A list framed like the dialog panels.
 fn framed_list(p: &mut Painter, r: Rect, list: &ListState, rows: Vec<Line<'static>>, focused: bool, id: &str) {
+    framed_rows(p, r, list, rows.len(), focused, id, |i| rows[i].clone());
+}
+
+/// `framed_list` for long lists: `row` is asked only for the rows that show.
+fn framed_rows(p: &mut Painter, r: Rect, list: &ListState, n: usize, focused: bool, id: &str, row: impl Fn(usize) -> Line<'static>) {
     let t = p.t;
     p.border(r, true, if focused { t.primary } else { t.panel }, "", fg(t.panel));
-    list.draw(p, Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2)), rows, focused, id);
+    list.draw_with(p, Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2)), n, focused, id, row);
 }
 
 // ---------- settings ----------
@@ -753,7 +758,11 @@ impl DirTree {
                             return None;
                         }
                         let path = e.path();
-                        let is_dir = path.is_dir();
+                        // The folder listing already says which are folders; only links need a look.
+                        let is_dir = match e.file_type() {
+                            Ok(t) if !t.is_symlink() => t.is_dir(),
+                            _ => path.is_dir(),
+                        };
                         if self.folders_only && !is_dir {
                             return None;
                         }
@@ -762,7 +771,7 @@ impl DirTree {
                     .collect()
             })
             .unwrap_or_default();
-        found.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        found.sort_by_cached_key(|(name, _, is_dir)| (!is_dir, name.to_lowercase()));
         entries.extend(found);
         self.entries = entries;
         self.dir = dir;
@@ -791,18 +800,15 @@ impl DirTree {
     pub fn draw(&self, p: &mut Painter, r: Rect, focused: bool) {
         let t = p.t;
         p.border(r, true, if focused { t.primary } else { t.panel }, &short_path(&self.dir.to_string_lossy()), bold(if focused { t.primary } else { t.muted }));
-        let rows: Vec<Line<'static>> = self
-            .entries
-            .iter()
-            .map(|(name, _, is_dir)| {
-                if *is_dir {
-                    Line::from(vec![Span::styled("📁 ", fg(t.text)), Span::styled(name.clone(), bold(t.text))])
-                } else {
-                    Line::from(vec![Span::styled("📄 ", fg(t.text)), Span::styled(name.clone(), fg(t.text))])
-                }
-            })
-            .collect();
-        self.list.draw(p, Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2)), rows, focused, "tree");
+        let row = |i: usize| {
+            let (name, _, is_dir) = &self.entries[i];
+            if *is_dir {
+                Line::from(vec![Span::styled("📁 ", fg(t.text)), Span::styled(name.clone(), bold(t.text))])
+            } else {
+                Line::from(vec![Span::styled("📄 ", fg(t.text)), Span::styled(name.clone(), fg(t.text))])
+            }
+        };
+        self.list.draw_with(p, Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2)), self.entries.len(), focused, "tree", row);
     }
 }
 
@@ -1059,23 +1065,19 @@ impl Dialog for History {
             return r.y;
         }
         let dim = fg(t.muted.over(t.bg, 0.6));
-        let rows = self
-            .shown
-            .iter()
-            .map(|&i| {
-                let e = &self.entries[i];
-                let gone = !e.exists();
-                Line::from(vec![
-                    Span::styled(if e.kind == "convert" { "⟳ " } else { "↓ " }, dim),
-                    Span::styled(e.title.clone(), if gone { dim.add_modifier(Modifier::CROSSED_OUT) } else { bold(t.text) }),
-                    Span::raw("  "),
-                    Span::styled(e.label.clone(), dim),
-                    Span::raw("  "),
-                    Span::styled(if gone { "moved or deleted".to_string() } else { e.when_text() }, dim),
-                ])
-            })
-            .collect();
-        framed_list(p, lr, &self.list, rows, !self.in_search, "h");
+        let row = |i: usize| {
+            let e = &self.entries[self.shown[i]];
+            let gone = !e.exists();
+            Line::from(vec![
+                Span::styled(if e.kind == "convert" { "⟳ " } else { "↓ " }, dim),
+                Span::styled(e.title.clone(), if gone { dim.add_modifier(Modifier::CROSSED_OUT) } else { bold(t.text) }),
+                Span::raw("  "),
+                Span::styled(e.label.clone(), dim),
+                Span::raw("  "),
+                Span::styled(if gone { "moved or deleted".to_string() } else { e.when_text() }, dim),
+            ])
+        };
+        framed_rows(p, lr, &self.list, self.shown.len(), !self.in_search, "h", row);
         r.y
     }
     fn key(&mut self, k: &KeyEvent, cx: &mut Cx) -> Out {
@@ -1233,29 +1235,26 @@ impl Dialog for Following {
         }
         help_line(p, x, r.y + 2, w, &[("enter", "get new"), ("a", "get all new"), ("s", "sync now"), ("del", "unfollow")]);
         let width = self.items.iter().map(|f| f.title.chars().count()).max().unwrap_or(0).min(28);
-        let rows = self
-            .items
-            .iter()
-            .map(|f| {
-                let new = f.new.len();
-                let (state, style) = if !f.error.is_empty() {
-                    ("couldn't check".to_string(), fg(t.error))
-                } else if new > 0 {
-                    (format!("{new} new"), bold(t.text))
-                } else {
-                    (format!("up to date · {}", f.checked_text()), fg(t.muted.over(t.bg, 0.6)))
-                };
-                let title: String = f.title.chars().take(width).collect();
-                Line::from(vec![
-                    Span::styled(if new > 0 { "● " } else { "○ " }, if new > 0 { bold(t.text) } else { fg(t.muted) }),
-                    Span::styled(super::draw::pad(&title, width), bold(t.text)),
-                    Span::raw("  "),
-                    Span::styled(super::draw::pad(&state, 24), style),
-                    Span::styled(f.choice().label(), fg(t.muted.over(t.bg, 0.6))),
-                ])
-            })
-            .collect();
-        framed_list(p, Rect::new(x, r.y + 3, w, r.height.saturating_sub(3)), &self.list, rows, true, "f");
+        let row = |i: usize| {
+            let f = &self.items[i];
+            let new = f.new.len();
+            let (state, style) = if !f.error.is_empty() {
+                ("couldn't check".to_string(), fg(t.error))
+            } else if new > 0 {
+                (format!("{new} new"), bold(t.text))
+            } else {
+                (format!("up to date · {}", f.checked_text()), fg(t.muted.over(t.bg, 0.6)))
+            };
+            let title: String = f.title.chars().take(width).collect();
+            Line::from(vec![
+                Span::styled(if new > 0 { "● " } else { "○ " }, if new > 0 { bold(t.text) } else { fg(t.muted) }),
+                Span::styled(super::draw::pad(&title, width), bold(t.text)),
+                Span::raw("  "),
+                Span::styled(super::draw::pad(&state, 24), style),
+                Span::styled(f.choice().label(), fg(t.muted.over(t.bg, 0.6))),
+            ])
+        };
+        framed_rows(p, Rect::new(x, r.y + 3, w, r.height.saturating_sub(3)), &self.list, self.items.len(), true, "f", row);
         r.y
     }
     fn key(&mut self, k: &KeyEvent, cx: &mut Cx) -> Out {
@@ -1394,22 +1393,18 @@ impl Dialog for PlaylistPick {
         let title_w = inner_w.saturating_sub(1 + 3 + num_w + 2 + 2 + len_w + 2);
         let cols = |a: &str, b: &str, c: &str| format!("   {a:>num_w$}  {c:<title_w$}  {b:>len_w$}");
         p.text(frame.x + 2, frame.y + 1, inner_w as u16 - 1, &cols("#", "length", "title"), dim);
-        let rows = self
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(i, (title, dur))| {
-                let on = self.selected.contains(&i);
-                let name = super::draw::pad(&super::draw::cut(title, title_w), title_w);
-                Line::from(vec![
-                    Span::styled(if on { " ✓ " } else { " · " }, if on { bold(t.primary) } else { dim }),
-                    Span::styled(format!("{:>num_w$}  ", i + 1), dim),
-                    Span::styled(name, if on { fg(t.text) } else { dim }),
-                    Span::styled(format!("  {dur:>len_w$}"), fg(t.muted)),
-                ])
-            })
-            .collect();
-        self.list.draw(p, Rect::new(frame.x + 1, frame.y + 2, frame.width.saturating_sub(2), frame.height.saturating_sub(3)), rows, focused, "e");
+        let row = |i: usize| {
+            let (title, dur) = &self.rows[i];
+            let on = self.selected.contains(&i);
+            let name = super::draw::pad(&super::draw::cut(title, title_w), title_w);
+            Line::from(vec![
+                Span::styled(if on { " ✓ " } else { " · " }, if on { bold(t.primary) } else { dim }),
+                Span::styled(format!("{:>num_w$}  ", i + 1), dim),
+                Span::styled(name, if on { fg(t.text) } else { dim }),
+                Span::styled(format!("  {dur:>len_w$}"), fg(t.muted)),
+            ])
+        };
+        self.list.draw_with(p, Rect::new(frame.x + 1, frame.y + 2, frame.width.saturating_sub(2), frame.height.saturating_sub(3)), self.rows.len(), focused, "e", row);
         // Under the table: the "first N" filter, then the count and the buttons on one row.
         let mut y = frame.bottom() + 1;
         p.text(x, y, 15, "Only the first", fg(t.muted));
@@ -1563,8 +1558,20 @@ impl ListAsk {
 
 // ---------- supported sites ----------
 
+/// What the search box leaves of the list, worked out when either changes.
+#[derive(Default)]
+struct SitesView {
+    /// Places in `all`.
+    rows: Vec<usize>,
+    text: String,
+    supported: bool,
+    letters: BTreeSet<char>,
+    broken: usize,
+}
+
 pub struct Sites {
     all: Option<Vec<(String, bool)>>,
+    view: SitesView,
     search: TextInput,
     list: ListState,
     in_list: bool,
@@ -1597,40 +1604,54 @@ impl Sites {
             },
             Msg::Sites,
         );
-        Sites { all: None, search: TextInput::new("", "Search sites, or paste a link to check it"), list: ListState::default(), in_list: false }
+        let mut s = Sites { all: None, view: SitesView::default(), search: TextInput::new("", "Search sites, or paste a link to check it"), list: ListState::default(), in_list: false };
+        s.refresh();
+        s
     }
     fn is_link(q: &str) -> bool {
         q.contains('/') || q.starts_with("http:") || q.starts_with("https:") || q.starts_with("www.")
     }
     /// The site names a link's domain points at: "www.youtube.com/..." → youtube.
-    fn matches_link(&self, q: &str) -> Vec<(String, bool)> {
+    fn matches_link(all: &[(String, bool)], q: &str) -> Vec<usize> {
         let q = q.trim();
         let rest = q.split("://").last().unwrap_or(q);
         let host = rest.split('/').next().unwrap_or("").to_lowercase();
         let labels: Vec<&str> = host.split('.').filter(|l| !["www", "m", "com", "org", "net", "tv", "co", "uk", "io", "be"].contains(l)).collect();
-        let Some(all) = &self.all else { return vec![] };
-        let mut out: Vec<(String, bool)> = all.iter().filter(|(n, _)| labels.iter().any(|l| n.to_lowercase() == *l)).cloned().collect();
+        let which = |keep: &dyn Fn(&str) -> bool| (0..all.len()).filter(|&i| keep(&all[i].0)).collect::<Vec<_>>();
+        let mut out = which(&|n| labels.iter().any(|l| n.to_lowercase() == *l));
         if out.is_empty() {
-            out = all.iter().filter(|(n, _)| labels.iter().any(|l| l.len() > 3 && n.to_lowercase().starts_with(l))).cloned().collect();
+            out = which(&|n| labels.iter().any(|l| l.len() > 3 && n.to_lowercase().starts_with(l)));
         }
         if host.contains("youtu.be") {
-            out.extend(all.iter().filter(|(n, _)| n == "youtube").cloned());
+            out.extend(which(&|n| n == "youtube"));
         }
         out
     }
-    fn rows(&self) -> (Vec<(String, bool)>, Line<'static>, bool) {
-        let t = theme::by_name("carrot");
-        let _ = t;
-        let q = self.search.value.trim().to_string();
-        let Some(all) = &self.all else { return (vec![], Line::from("Loading yt-dlp's site list…"), false) };
-        if Self::is_link(&q) {
-            let m = self.matches_link(&q);
+    /// Work out `view` again, after the list arrives or the search changes.
+    fn refresh(&mut self) {
+        let q = self.search.value.trim();
+        let Some(all) = &self.all else {
+            self.view = SitesView { text: "Loading yt-dlp's site list…".into(), ..Default::default() };
+            return;
+        };
+        let (rows, text, supported) = Self::matching(all, q);
+        self.view = SitesView {
+            letters: rows.iter().map(|&i| site_letter(&all[i].0)).collect(),
+            broken: rows.iter().filter(|&&i| !all[i].1).count(),
+            rows,
+            text,
+            supported,
+        };
+    }
+    fn matching(all: &[(String, bool)], q: &str) -> (Vec<usize>, String, bool) {
+        if Self::is_link(q) {
+            let m = Self::matches_link(all, q);
             let found = !m.is_empty();
-            let text = if found { format!("✓ Supported  by {}", m[0].0) } else { "No dedicated support. Carrot Leaf will still try: many pages with a plain video work.".into() };
-            return (m, Line::from(text), found);
+            let text = if found { format!("✓ Supported  by {}", all[m[0]].0) } else { "No dedicated support. Carrot Leaf will still try: many pages with a plain video work.".into() };
+            return (m, text, found);
         }
         let low = q.to_lowercase();
-        let rows: Vec<(String, bool)> = all.iter().filter(|(n, _)| n.to_lowercase().contains(&low)).cloned().collect();
+        let rows: Vec<usize> = (0..all.len()).filter(|&i| low.is_empty() || all[i].0.to_lowercase().contains(&low)).collect();
         let text = if q.is_empty() {
             "Type to filter. Sites marked broken may not work right now.".to_string()
         } else if !rows.is_empty() {
@@ -1638,7 +1659,7 @@ impl Sites {
         } else {
             format!("No site called “{q}”. Paste a link to check it directly.")
         };
-        (rows, Line::from(text), false)
+        (rows, text, false)
     }
 }
 
@@ -1669,8 +1690,8 @@ const RAIL_W: u16 = 6;
 impl Sites {
     /// Move the highlight to the first site under `letter`, if any.
     fn jump(&mut self, letter: char) -> bool {
-        let rows = self.rows().0;
-        match rows.iter().position(|(n, _)| site_letter(n) == letter) {
+        let all = self.all.as_deref().unwrap_or(&[]);
+        match self.view.rows.iter().position(|&i| site_letter(&all[i].0) == letter) {
             Some(i) => {
                 self.list.index = i;
                 self.list.show_at_top();
@@ -1704,22 +1725,21 @@ impl Dialog for Sites {
         p.text(x + 2, r.y + 3, 1, "⌕", bold(if focused { t.primary } else { t.muted }));
         self.search.draw(p, x + 4, r.y + 3, w.saturating_sub(6), t.bg, t.text, focused);
         p.click(Rect::new(x + 1, r.y + 3, w.saturating_sub(2), 1), "search");
-        let (rows, line, ok) = self.rows();
+        let all = self.all.as_deref().unwrap_or(&[]);
+        let SitesView { rows, text, supported: ok, letters: present, broken: n_broken } = &self.view;
         let q = self.search.value.trim();
-        let style = if Self::is_link(q) && ok {
+        let style = if Self::is_link(q) && *ok {
             bold(t.success)
         } else if Self::is_link(q) && self.all.is_some() {
             bold(t.warning)
         } else {
             dim
         };
-        let text: String = line.spans.iter().map(|s| s.content.to_string()).collect();
-        p.text(x, r.y + 5, w, &text, style);
+        p.text(x, r.y + 5, w, text, style);
         // The A–Z rail: letters with sites in the list are clickable; the current one is solid.
         let list_y = r.y + 7;
         let list_h = r.height.saturating_sub(7 + 2);
-        let present: BTreeSet<char> = rows.iter().map(|(n, _)| site_letter(n)).collect();
-        let current = rows.get(self.list.index).map(|(n, _)| site_letter(n));
+        let current = rows.get(self.list.index).map(|&i| site_letter(&all[i].0));
         for (i, c) in RAIL.chars().enumerate() {
             let (cx, cy) = (x + (i as u16 % 2) * 3, list_y + 1 + i as u16 / 2);
             if cy >= list_y + list_h {
@@ -1738,16 +1758,19 @@ impl Dialog for Sites {
             }
         }
         let broken = fg(t.error);
-        let n_broken = rows.iter().filter(|(_, ok)| !ok).count();
-        let lines = rows
-            .into_iter()
-            .map(|(n, ok)| if ok { Line::from(Span::styled(n, fg(t.text))) } else { Line::from(vec![Span::styled(n, fg(t.text)), Span::styled("  ● broken", broken)]) })
-            .collect();
-        framed_list(p, Rect::new(x + RAIL_W + 1, list_y, w.saturating_sub(RAIL_W + 1), list_h), &self.list, lines, self.in_list, "s");
+        let row = |i: usize| {
+            let (n, ok) = &all[rows[i]];
+            let mut spans = vec![Span::styled(n.clone(), fg(t.text))];
+            if !ok {
+                spans.push(Span::styled("  ● broken", broken));
+            }
+            Line::from(spans)
+        };
+        framed_rows(p, Rect::new(x + RAIL_W + 1, list_y, w.saturating_sub(RAIL_W + 1), list_h), &self.list, rows.len(), self.in_list, "s", row);
         // Footer.
         let fy = list_y + list_h + 1;
         p.text(x, fy, w, "↑↓ move · a–z jump · tab search · esc close", dim);
-        if n_broken > 0 {
+        if *n_broken > 0 {
             let note = format!("{n_broken} marked broken");
             let nw = super::draw::width(&note) as u16;
             p.text((x + w).saturating_sub(nw), fy, nw, &note, dim);
@@ -1763,7 +1786,7 @@ impl Dialog for Sites {
             }
             _ => {}
         }
-        let n = self.rows().0.len();
+        let n = self.view.rows.len();
         if self.in_list {
             if let KeyCode::Char(c) = k.code {
                 let c = c.to_ascii_uppercase();
@@ -1774,6 +1797,7 @@ impl Dialog for Sites {
             }
             self.list.key(k, n, None);
         } else if !self.list.key(k, n, None) && self.search.key(k) == Edit::Changed {
+            self.refresh();
             self.list = ListState::default();
         }
         Out::None
@@ -1781,6 +1805,7 @@ impl Dialog for Sites {
     fn paste(&mut self, text: &str, _cx: &mut Cx) -> Out {
         self.in_list = false;
         self.search.insert(text.trim());
+        self.refresh();
         self.list = ListState::default();
         Out::None
     }
@@ -1795,12 +1820,11 @@ impl Dialog for Sites {
         }
         Out::None
     }
-    fn msg(&mut self, m: &Msg, _cx: &mut Cx) -> bool {
-        if let Msg::Sites(v) = m {
-            self.all = Some(v.clone());
-            return true;
-        }
-        false
+    fn msg(&mut self, m: Msg, _cx: &mut Cx) -> Option<Msg> {
+        let Msg::Sites(v) = m else { return Some(m) };
+        self.all = Some(v);
+        self.refresh();
+        None
     }
     fn any(&mut self) -> &mut dyn Any {
         self
@@ -1873,8 +1897,9 @@ impl Dialog for Search {
         } else if self.hits.is_empty() {
             format!("Not said in any of your {n} videos.")
         } else {
-            let videos: BTreeSet<usize> = self.hits.iter().map(|h| h.transcript).collect();
-            format!("{} moment{} in {} video{}.", self.hits.len(), if self.hits.len() != 1 { "s" } else { "" }, videos.len(), if videos.len() != 1 { "s" } else { "" })
+            // Hits come grouped by video.
+            let videos = self.hits.chunk_by(|a, b| a.transcript == b.transcript).count();
+            format!("{} moment{} in {videos} video{}.", self.hits.len(), if self.hits.len() != 1 { "s" } else { "" }, if videos != 1 { "s" } else { "" })
         };
         let bottom = r.y + r.height;
         p.para(x, bottom.saturating_sub(2), w, vec![Span::styled(status, dim)], 2);
@@ -1884,15 +1909,12 @@ impl Dialog for Search {
         let lib = self.library.as_ref().unwrap();
         let ph = bottom.saturating_sub(2).saturating_sub(r.y + 5);
         let lw = w * 2 / 5;
-        let rows = self
-            .hits
-            .iter()
-            .map(|h| {
-                let tr = &lib[h.transcript];
-                Line::from(vec![Span::styled(format!("{:>7}", time_text(Some(tr.cues[h.index].start))), bold(t.text)), Span::raw("  "), Span::styled(tr.title.clone(), fg(t.text))])
-            })
-            .collect();
-        framed_list(p, Rect::new(x, r.y + 5, lw, ph), &self.list, rows, self.in_list, "hit");
+        let row = |i: usize| {
+            let h = &self.hits[i];
+            let tr = &lib[h.transcript];
+            Line::from(vec![Span::styled(format!("{:>7}", time_text(Some(tr.cues[h.index].start))), bold(t.text)), Span::raw("  "), Span::styled(tr.title.clone(), fg(t.text))])
+        };
+        framed_rows(p, Rect::new(x, r.y + 5, lw, ph), &self.list, self.hits.len(), self.in_list, "hit", row);
         // The transcript around the hit.
         if let Some((tr, hit)) = self.current() {
             let cx = x + lw + 2;
@@ -1986,13 +2008,11 @@ impl Dialog for Search {
         }
         Out::None
     }
-    fn msg(&mut self, m: &Msg, _cx: &mut Cx) -> bool {
-        if let Msg::Transcripts(lib) = m {
-            self.library = Some(lib.clone());
-            self.search();
-            return true;
-        }
-        false
+    fn msg(&mut self, m: Msg, _cx: &mut Cx) -> Option<Msg> {
+        let Msg::Transcripts(lib) = m else { return Some(m) };
+        self.library = Some(lib);
+        self.search();
+        None
     }
     fn any(&mut self) -> &mut dyn Any {
         self
@@ -2268,15 +2288,15 @@ impl Dialog for YouTubeSearch {
         }
         Out::None
     }
-    fn msg(&mut self, m: &Msg, _cx: &mut Cx) -> bool {
-        if let Msg::SearchHits { token, result } = m {
-            if *token == self.token {
-                self.hits = Some(result.clone());
+    fn msg(&mut self, m: Msg, _cx: &mut Cx) -> Option<Msg> {
+        match m {
+            Msg::SearchHits { token, result } if token == self.token => {
+                self.hits = Some(result);
                 self.list = ListState::default();
-                return true;
+                None
             }
+            m => Some(m),
         }
-        false
     }
     fn any(&mut self) -> &mut dyn Any {
         self
