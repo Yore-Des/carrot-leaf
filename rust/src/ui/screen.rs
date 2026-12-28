@@ -2440,6 +2440,10 @@ fn unused(_: Rgb, _: Style) {
 }
 
 #[cfg(test)]
+#[path = "bench.rs"]
+mod bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc;
