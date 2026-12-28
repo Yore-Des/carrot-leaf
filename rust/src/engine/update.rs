@@ -6,6 +6,8 @@
 //! installed with uv or pipx.
 
 use super::deps;
+use serde::Deserializer;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use std::process::{Command, Stdio};
 
 pub const PYPI_URL: &str = "https://pypi.org/pypi/yt-dlp/json";
@@ -58,10 +60,39 @@ pub fn latest_version() -> Option<String> {
     latest_from(PYPI_URL)
 }
 
-fn latest_from(url: &str) -> Option<String> {
+pub(crate) fn latest_from(url: &str) -> Option<String> {
     let resp = ureq::get(url).timeout(std::time::Duration::from_secs(4)).call().ok()?;
-    let v: serde_json::Value = resp.into_json().ok()?;
-    v["info"]["version"].as_str().map(String::from)
+    version_in(resp.into_reader())
+}
+
+/// `info.version` from PyPI's JSON. It comes early in an answer of over a megabyte, mostly
+/// old releases, so reading stops there and the rest is never downloaded.
+fn version_in(body: impl std::io::Read) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Info {
+        version: String,
+    }
+    struct Find<'a>(&'a mut Option<String>);
+    impl<'de> Visitor<'de> for Find<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a PyPI project")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "info" {
+                    *self.0 = Some(map.next_value::<Info>()?.version);
+                    break;
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+    let mut found = None;
+    // Stopping early leaves the map unfinished, which reads as an error; `found` is what counts.
+    let _ = serde_json::Deserializer::from_reader(std::io::BufReader::new(body)).deserialize_map(Find(&mut found));
+    found
 }
 
 /// The newer version string, or None if up to date or offline.
@@ -167,4 +198,18 @@ pub fn start_self_upgrade() -> bool {
         c.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     c.spawn().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_in;
+
+    #[test]
+    fn finds_the_version_and_stops_there() {
+        // Cut off mid-release: everything needed came before.
+        assert_eq!(version_in(&br#"{"info":{"name":"yt-dlp","version":"2026.12.1"},"releases":{"1.0":["#[..]).as_deref(), Some("2026.12.1"));
+        assert_eq!(version_in(&br#"{"releases":{"1.0":[]},"info":{"version":"2.0"}}"#[..]).as_deref(), Some("2.0"));
+        assert_eq!(version_in(&br#"{"message":"Not Found"}"#[..]), None);
+        assert_eq!(version_in(&b"<html>"[..]), None);
+    }
 }

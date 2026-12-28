@@ -7,7 +7,6 @@
 use super::{deps, probe};
 use image::RgbImage;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,6 +18,8 @@ pub trait FrameSource: Send + Sync {
     fn frame(&self, t: f64) -> Option<RgbImage>;
 }
 
+const SHEETS_KEPT: usize = 6;
+
 pub struct StoryboardFrames {
     duration: f64,
     rows: u32,
@@ -27,7 +28,8 @@ pub struct StoryboardFrames {
     width: u32,
     height: u32,
     sheets: Vec<String>,
-    cache: Mutex<HashMap<usize, Arc<RgbImage>>>,
+    /// The last few sheets, newest at the end. Each is several megabytes once decoded.
+    cache: Mutex<Vec<(usize, Arc<RgbImage>)>>,
 }
 
 impl FrameSource for StoryboardFrames {
@@ -54,11 +56,21 @@ impl FrameSource for StoryboardFrames {
 
 impl StoryboardFrames {
     fn sheet(&self, n: usize) -> Option<Arc<RgbImage>> {
-        if let Some(s) = self.cache.lock().unwrap().get(&n) {
-            return Some(s.clone());
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(i) = cache.iter().position(|(k, _)| *k == n) {
+                let hit = cache.remove(i);
+                cache.push(hit);
+                return cache.last().map(|(_, s)| s.clone());
+            }
         }
         let img = Arc::new(probe::fetch_image(self.sheets.get(n)?, 10)?);
-        self.cache.lock().unwrap().insert(n, img.clone());
+        let mut cache = self.cache.lock().unwrap();
+        cache.retain(|(k, _)| *k != n);
+        cache.push((n, img.clone()));
+        if cache.len() > SHEETS_KEPT {
+            cache.remove(0);
+        }
         Some(img)
     }
 }
@@ -117,7 +129,7 @@ pub fn for_video(info: &probe::VideoInfo) -> Option<Arc<dyn FrameSource>> {
         width: n("width") as u32,
         height: n("height") as u32,
         sheets: b["fragments"].as_array()?.iter().filter_map(|f| f.get("url").and_then(Value::as_str).map(String::from)).collect(),
-        cache: Mutex::new(HashMap::new()),
+        cache: Mutex::new(vec![]),
     }))
 }
 

@@ -63,7 +63,7 @@ pub struct Job {
     pub fields: HashMap<String, String>,
     pub started: Option<std::time::Instant>,
     pub keep_transcript: bool,
-    pub info_json: Option<(Value, std::time::Instant)>,
+    pub info_json: Option<(Arc<Value>, std::time::Instant)>,
     pub cancel: Cancel,
 }
 
@@ -95,6 +95,12 @@ impl Job {
     }
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+    /// Let go of the lookup once no run of this job can use it any more.
+    pub fn drop_stale_info(&mut self) {
+        if self.state == State::Done || self.info_json.as_ref().is_some_and(|(_, at)| at.elapsed() >= INFO_JSON_MAX_AGE) {
+            self.info_json = None;
+        }
     }
 }
 
@@ -222,7 +228,7 @@ fn run(job: &Job, work: &Path, download_dir: &Path, ffmpeg: Option<&str>, on_pro
         .filter(|(_, at)| at.elapsed() < INFO_JSON_MAX_AGE)
         .and_then(|(val, _)| {
             let p = work.join(".carrot-probe.info.json");
-            serde_json::to_vec(val).ok().and_then(|bytes| std::fs::write(&p, bytes).ok().map(|()| p))
+            serde_json::to_vec(&**val).ok().and_then(|bytes| std::fs::write(&p, bytes).ok().map(|()| p))
         });
 
     let mut run_once = |load_info: Option<&Path>| -> Result<(super::proc::Finished, Option<Value>, bool), String> {

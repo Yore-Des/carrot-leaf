@@ -163,7 +163,7 @@ pub fn load_all() -> Vec<Transcript> {
         .map(|p| (p.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    files.into_iter().filter_map(|(_, p)| serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()).collect()
+    files.into_iter().filter_map(|(_, p)| serde_json::from_slice(&std::fs::read(p).ok()?).ok()).collect()
 }
 
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""([^"]+)""#).unwrap());
@@ -176,17 +176,48 @@ pub fn needles(query: &str) -> Vec<String> {
     out
 }
 
+/// A lowercase word to look for in any case. Typing runs this on every line of every
+/// transcript, so plain words are matched in place, without a lowercased copy.
+struct Needle {
+    word: String,
+    /// The word's rarest letter and where it is, to skip quickly to likely places.
+    rare: (usize, u8),
+}
+
+impl Needle {
+    fn new(word: String) -> Self {
+        const COMMON_LAST: &[u8] = b"zqxjkvbpygfwmucldrhsnioate";
+        let rank = |b: &u8| COMMON_LAST.iter().position(|c| c == b).unwrap_or(0);
+        let rare = word.bytes().enumerate().min_by_key(|(_, b)| rank(b)).unwrap_or((0, 0));
+        Needle { word, rare }
+    }
+    fn is_in(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        // İ and the Kelvin sign are the only letters outside ASCII whose lowercase has ASCII in
+        // it. They start with these bytes, as some others do; those just take the slow way.
+        if !self.word.is_ascii() || (!text.is_ascii() && memchr::memchr2(0xC4, 0xE2, bytes).is_some()) {
+            return text.to_lowercase().contains(&self.word);
+        }
+        let (at, letter) = self.rare;
+        memchr::memchr2_iter(letter, letter.to_ascii_uppercase(), bytes)
+            .filter_map(|i| bytes.get(i.checked_sub(at)?..)?.get(..self.word.len()))
+            .any(|found| found.eq_ignore_ascii_case(self.word.as_bytes()))
+    }
+}
+
 /// Cues containing every word of `query`, newest videos first.
 pub fn search(query: &str, library: &[Transcript], limit: usize) -> Vec<Hit> {
-    let wanted = needles(query);
+    let mut wanted = needles(query);
+    // The longest word rules out the most lines, so look for it first.
+    wanted.sort_by_key(|w| std::cmp::Reverse(w.len()));
     if wanted.is_empty() {
         return vec![];
     }
+    let wanted: Vec<Needle> = wanted.into_iter().map(Needle::new).collect();
     let mut hits = vec![];
     for (ti, t) in library.iter().enumerate() {
         for (i, cue) in t.cues.iter().enumerate() {
-            let low = cue.text.to_lowercase();
-            if wanted.iter().all(|n| low.contains(n.as_str())) {
+            if wanted.iter().all(|n| n.is_in(&cue.text)) {
                 hits.push(Hit { transcript: ti, index: i });
                 if hits.len() >= limit {
                     return hits;
@@ -195,4 +226,24 @@ pub fn search(query: &str, library: &[Transcript], limit: usize) -> Vec<Hit> {
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_what_lowercasing_both_sides_would() {
+        let texts = ["Low TIDE at the Café", "ΟΔΟΣ means road", "300 \u{212A}elvin", "\u{130}stanbul", "", "tid", "İ and low tide", "ittide"];
+        let queries = ["tide low", "\"low tide\"", "CAFÉ", "café low", "οδος", "ΟΔΟΣ", "kelvin", "istanbul", "i\u{307}stanbul", "t", "tide", "30", "°", "zebra low"];
+        assert!(('\u{80}'..=char::MAX).filter(|c| c.to_lowercase().any(|l| l.is_ascii())).eq(['\u{130}', '\u{212A}']));
+        for q in queries {
+            let words = needles(q);
+            for t in texts {
+                let low = t.to_lowercase();
+                let expected = words.iter().all(|w| low.contains(w.as_str()));
+                assert_eq!(words.iter().all(|w| Needle::new(w.clone()).is_in(t)), expected, "{q:?} in {t:?}");
+            }
+        }
+    }
 }

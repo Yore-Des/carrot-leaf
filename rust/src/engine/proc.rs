@@ -1,6 +1,6 @@
 //! Run a child process line by line, killing it as soon as the job is cancelled.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,31 +35,27 @@ pub fn run_lines(mut cmd: Command, cancel: &Cancel, mut on_line: impl FnMut(&str
     std::thread::spawn(move || {
         // yt-dlp ends progress lines with \r or \n; split on both.
         let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
+        let mut line = Vec::new();
         loop {
-            buf.clear();
-            let mut byte = [0u8; 1];
-            let mut got = false;
-            loop {
-                match reader.read(&mut byte) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        got = true;
-                        if byte[0] == b'\n' || byte[0] == b'\r' {
-                            break;
-                        }
-                        buf.push(byte[0]);
-                    }
-                    Err(_) => break,
+            let chunk = match reader.fill_buf() {
+                Ok(c) => c,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => &[],
+            };
+            let ended = chunk.is_empty();
+            let end = chunk.iter().position(|b| matches!(b, b'\n' | b'\r'));
+            line.extend_from_slice(&chunk[..end.unwrap_or(chunk.len())]);
+            let used = end.map_or(chunk.len(), |i| i + 1);
+            reader.consume(used);
+            if (end.is_some() || ended) && !line.is_empty() {
+                if tx.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                    return;
                 }
+                line.clear();
             }
-            if !got {
+            if ended {
                 return;
             }
-            if !buf.is_empty() && tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
-                return;
-            }
-            let _ = reader.fill_buf();
         }
     });
     loop {
@@ -74,6 +70,8 @@ pub fn run_lines(mut cmd: Command, cancel: &Cancel, mut on_line: impl FnMut(&str
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    // Its output has closed, so it's about to exit: look again soon, then ease off.
+    let mut pause = Duration::from_millis(1);
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -82,10 +80,35 @@ pub fn run_lines(mut cmd: Command, cancel: &Cancel, mut on_line: impl FnMut(&str
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
+            }
             Err(e) => return Err(RunError::Spawn(e.to_string())),
         }
     };
     let stderr = err_thread.join().unwrap_or_default();
     Ok(Finished { status, stderr })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn lines(script: &str) -> Vec<String> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        let mut out = vec![];
+        assert!(run_lines(cmd, &Cancel::default(), |l| out.push(l.to_string())).is_ok());
+        out
+    }
+
+    #[test]
+    fn splits_on_both_line_ends_and_keeps_the_last_line() {
+        assert_eq!(lines(r"printf 'one\rtwo\r\n\nthree\nlast'"), ["one", "two", "three", "last"]);
+        assert!(lines("true").is_empty());
+        // Longer than the read buffer, and cut inside a line.
+        let long = lines("printf '%20000d\\n%5d' 7 8");
+        assert_eq!((long.len(), long[0].len(), long[1].as_str()), (2, 20000, "    8"));
+    }
 }

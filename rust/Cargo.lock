@@ -126,6 +126,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "image",
+ "memchr",
  "percent-encoding",
  "ratatui",
  "regex",

@@ -180,6 +180,9 @@ fn best() -> String {
 }
 
 fn extras_from(map: &Map<String, Value>) -> Extras {
+    if map.is_empty() {
+        return Extras::default();
+    }
     let mut full = serde_json::to_value(Extras::default()).unwrap();
     for (k, v) in map {
         if full.get(k).is_some() {

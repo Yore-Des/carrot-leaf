@@ -5,7 +5,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::process::Stdio;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// Channels list their newest videos first; past this many, the picker gets unwieldy.
 pub const PLAYLIST_LIMIT: usize = 500;
@@ -21,7 +21,8 @@ pub struct VideoInfo {
     pub thumbnail: Option<String>,
     pub extractor: String,
     pub max_height: Option<u32>,
-    pub raw: Value,
+    /// Everything yt-dlp said, often over a megabyte: shared, never copied.
+    pub raw: Arc<Value>,
     pub probed_at: std::time::Instant,
 }
 
@@ -283,7 +284,7 @@ pub fn playlist_info(info: &Value, url: &str) -> Result<PlaylistInfo, String> {
 }
 
 pub fn video_info(info: Value, url: &str) -> VideoInfo {
-    let formats: Vec<Value> = info.get("formats").and_then(Value::as_array).cloned().unwrap_or_default();
+    let formats = info.get("formats").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     VideoInfo {
         url: str_of(&info, "webpage_url").unwrap_or_else(|| url.to_string()),
         title: str_of(&info, "title").unwrap_or_else(|| "Untitled".into()),
@@ -292,8 +293,8 @@ pub fn video_info(info: Value, url: &str) -> VideoInfo {
         upload_date: str_of(&info, "upload_date"),
         thumbnail: pick_thumbnail(&info),
         extractor: str_of(&info, "extractor_key").unwrap_or_default(),
-        max_height: max_video_height(&formats),
-        raw: info,
+        max_height: max_video_height(formats),
+        raw: Arc::new(info),
         probed_at: std::time::Instant::now(),
     }
 }
