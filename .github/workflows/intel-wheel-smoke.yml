@@ -1,0 +1,71 @@
+name: Intel wheel smoke test (no publish)
+
+on:
+  push:
+    branches: [test-intel-wheel-1.1.2]
+    paths: ['.github/workflows/intel-wheel-smoke.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  intel-wheel:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm native Intel host
+        run: |
+          test "$(uname -m)" = x86_64
+          sw_vers
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64
+          manylinux: auto
+          args: --release --out dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inspect wheel tag, executable architecture and minimum macOS
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, tempfile, zipfile
+          wheels = list(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, wheels
+          wheel = wheels[0]
+          print("Wheel:", wheel.name, flush=True)
+          assert wheel.name == "carrot_leaf-1.1.2-py3-none-macosx_10_12_x86_64.whl", wheel.name
+          with zipfile.ZipFile(wheel) as z, tempfile.TemporaryDirectory() as td:
+              names = [n for n in z.namelist() if n.endswith(".data/scripts/carrot")]
+              assert len(names) == 1, names
+              binary = pathlib.Path(td) / "carrot"
+              binary.write_bytes(z.read(names[0]))
+              arches = subprocess.check_output(["lipo", "-archs", str(binary)], text=True).strip()
+              print("Architectures:", arches, flush=True)
+              assert arches == "x86_64", arches
+              info = subprocess.check_output(["otool", "-l", str(binary)], text=True)
+              blocks = re.split(r"(?m)^Load command \d+\s*$", info)
+              floors = []
+              for block in blocks:
+                  if "LC_BUILD_VERSION" in block:
+                      floors.extend(re.findall(r"(?m)^\s*minos\s+(\d+(?:\.\d+)*)\s*$", block))
+                  elif "LC_VERSION_MIN_MACOSX" in block:
+                      floors.extend(re.findall(r"(?m)^\s*version\s+(\d+(?:\.\d+)*)\s*$", block))
+              print("Mach-O minimum macOS:", floors, flush=True)
+              assert floors, "No Mach-O minimum OS load command found"
+              assert all(tuple(map(int, f.split(".")))[:2] <= (10, 12) for f in floors), floors
+          PY
+      - name: Install isolated wheel and smoke test CLI
+        run: |
+          python -m venv "$RUNNER_TEMP/carrot-intel"
+          "$RUNNER_TEMP/carrot-intel/bin/python" -m pip install --no-deps dist/*.whl
+          version="$("$RUNNER_TEMP/carrot-intel/bin/carrot" --version)"
+          echo "$version"
+          echo "$version" | grep -E '(^|[[:space:]])1\.1\.2([[:space:]]|$)'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: carrot-intel-wheel-smoke
+          path: dist/*.whl
+          if-no-files-found: ignore
+          retention-days: 7
